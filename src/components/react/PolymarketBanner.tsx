@@ -73,8 +73,10 @@ export default function PolymarketBanner() {
                 allowedTags.includes(t.slug?.toLowerCase())
               )
             })
-            // Take top 12
-            setEvents(filteredData.slice(0, 12))
+            // Take top 12 (keep fallback events if filter yields 0 matches)
+            if (filteredData.length > 0) {
+              setEvents(filteredData.slice(0, 12))
+            }
           }
         }
       } catch (err) {

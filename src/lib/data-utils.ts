@@ -15,14 +15,14 @@ export async function getAllPosts(): Promise<CollectionEntry<'blog'>[]> {
 export async function getDailyPosts(): Promise<CollectionEntry<'blog'>[]> {
   const posts = await getCollection('blog')
   return posts
-    .filter((post) => post.data.isDaily || post.id.startsWith('daily-'))
+    .filter((post) => !post.data.draft && (post.data.isDaily || post.id.startsWith('daily-')))
     .sort((a, b) => b.data.date.valueOf() - a.data.date.valueOf())
 }
 
 export async function getWeeklyPosts(): Promise<CollectionEntry<'blog'>[]> {
   const posts = await getCollection('blog')
   return posts
-    .filter((post) => post.id.startsWith('weekly-'))
+    .filter((post) => !post.data.draft && post.id.startsWith('weekly-'))
     .sort((a, b) => b.data.date.valueOf() - a.data.date.valueOf())
 }
 
@@ -61,7 +61,9 @@ export async function getAllTags(): Promise<Map<string, number>> {
 
 export async function getAllProjects(): Promise<CollectionEntry<'projects'>[]> {
   const projects = await getCollection('projects')
-  return projects.sort((a, b) => {
+  return projects
+    .filter((project) => !project.data.draft)
+    .sort((a, b) => {
     const orderA = a.data.order ?? 0
     const orderB = b.data.order ?? 0
     if (orderA !== orderB) {

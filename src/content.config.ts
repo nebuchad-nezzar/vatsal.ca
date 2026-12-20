@@ -56,6 +56,7 @@ const projects = defineCollection({
       startDate: z.coerce.date().optional(),
       endDate: z.coerce.date().optional(),
       order: z.number().optional(),
+      draft: z.boolean().optional(),
     }),
 })
 

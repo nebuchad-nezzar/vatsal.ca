@@ -1,0 +1,256 @@
+---
+title: 'Correlation Is Cheap; Cointegration Is Rare'
+description: 'Ten trendy AI pairs walked into an ADF test—seven walked out as directional bets.'
+date: 2026-12-18
+tags: ['Quant', 'Stat-Arb', 'Pairs Trading', 'Cointegration', 'Kalman Filter', 'Mean Reversion']
+image: 'assets/banner.jpg'
+authors: ['enscribe']
+---
+
+import Callout from '@/components/Callout.astro'
+
+Most introductions to pairs trading reduce statistical arbitrage to a cliché: *"find two correlated stocks, buy the laggard, short the winner, and wait for them to revert to the average."*
+
+On an institutional stat-arb desk, that shortcut is the fastest way to blow up a book. Single-stock prices do **not** mean-revert—they follow non-stationary random walks with drift. Two stocks can exhibit a `0.85` daily return correlation for years while their price ratio drifts permanently apart until one leg doubles and the other goes to zero.
+
+Here, I walk through **mean-reverting pairs trading from first principles to live execution**—starting with the core intuition (spreads, z-scores, and cointegration), formalizing the stochastic machinery (**$I(1) \to I(0)$ cointegration**, **Engle–Granger / Johansen tests**, **Ornstein–Uhlenbeck half-life**, and **state-space Kalman filter recursion**), screen **10 niche 2026 AI, power, and market-structure pairs** against a strict **6-point institutional checklist**, and run a zero-lookahead **Out-of-Sample (`2025–2026`) backtest**—reporting both what worked and what failed.
+
+---
+
+## First Principles: What Mean Reversion Actually Means
+
+### The Intuition (For Newcomers)
+Imagine two people walking through a park connected by an **elastic leash**. Neither person walks in a straight line—each wanders unpredictably left and right (a **random walk**). If you try to predict where *Person A* will be in 20 minutes, you have no idea.
+
+Yet because of the leash, the **distance between Person A and Person B** cannot grow arbitrarily large. Whenever Person A sprints too far ahead, the tension in the leash pulls them back together.
+
+In financial markets:
+* **Person A and Person B** are two economically linked stocks—for example, **Constellation Energy (`CEG`)** and **Vistra (`VST`)**, both selling electricity into the exact same US AI data-center power grids.
+* **The Distance Between Them** is the **Spread** ($S_t = \ln P_{A,t} - \beta \ln P_{B,t}$).
+* **The Z-Score** simply measures how stretched the leash is right now in units of standard deviation:
+  $$z_t = \frac{S_t - \mu_S}{\sigma_S}$$
+  When $z_t > +2.0$, Stock A is abnormally expensive relative to Stock B → **short A, buy $\beta$ dollars of B**. When $z_t < -2.0$, Stock A is abnormally cheap relative to Stock B → **buy A, short $\beta$ dollars of B**. When the leash relaxes back toward zero ($|z_t| < 0.5$), you close both legs and pocket the convergence—**regardless of whether the overall stock market went up or down.**
+
+### The Institutional Reality (Why Mean Reversion Exists — and Why It Breaks)
+To a quantitative researcher or portfolio manager, mean reversion is **not** a mystical law of physics. It has a precise economic identity and a precise failure mode:
+
+1. **Economically, it is slow market making (liquidity provision).** When an ETF rebalance, forced margin liquidation, or sector-fund inflow temporarily pushes Stock A away from its cointegrated twin Stock B *without* changing their relative long-term cash flows, the pairs trader absorbs that order-flow imbalance and earns a liquidity premium when the dislocation heals (*Gatev, Goetzmann & Rouwenhorst, 2006*; *Avellaneda & Lee, 2010*).
+2. **As a risk profile, it is short convexity (short structural breaks).** You harvest steady, market-neutral wins until a **fundamental regime change**—an M&A deal, a technological moat shift (like `NVDA` pulling away from `AMD`), or an earnings collapse—snaps the leash permanently.
+
+### The Four Horizons of Mean Reversion in Financial Markets
+One of the most common mistakes in quantitative finance is talking about "mean reversion" as if it were a single phenomenon. In reality, mean reversion operates across **four distinct time horizons**, each driven by a completely different market mechanism, capacity limit, and risk factor:
+
+![The Complete Spectrum of Mean Reversion in Financial Markets](assets/pr13_mean_reversion_taxonomy.png)
+
+* **1. Microstructure Horizon (Seconds → Minutes):** Driven by **bid-ask bounce** and market-maker inventory replenishment (when an aggressive market order sweeps the book, prices temporarily overshoot and snap back). This belongs to high-frequency market makers; adverse selection against informed flow is the primary hazard.
+* **2. Short-Term Liquidity / Flow Horizon (1 → 5 Days):** Driven by non-fundamental order-flow imbalances—end-of-month pension rebalancing, ETF creation/redemption baskets, and forced margin liquidations (*Jegadeesh, 1990*; *Lehmann, 1990*). Short-term reversal earns a liquidity-provision premium but suffers high turnover.
+* **3. Cointegrated Relative-Value Horizon (1 → 6 Weeks — Pairs Trading):** Driven by an **economic tether** between two (or more) securities sharing the same underlying cash-flow factor (`CEG/VST`, `ETN/VRT`). This is the institutional sweet spot of Ornstein–Uhlenbeck half-lives (`5–30 days`).
+* **4. Multi-Year Valuation / Overreaction Horizon (1 → 3 Years):** Documented by **De Bondt & Thaler (1985)** and **Poterba & Summers (1988)**, where long-horizon equity returns exhibit negative autocorrelation as investors systematically overreact to multi-year earnings streaks. Capacity is enormous, but Sharpe is low and career risk is high.
+
+### Generalizing From One Pair to PCA / Factor-Neutral Stat-Arb (*Avellaneda & Lee, 2010*)
+On a modern multi-strategy pod, pairs trading is simply the 2-asset special case of **factor-neutral residual mean reversion**. Instead of pairing Stock A against a single Stock B, a desk decomposes each stock's return against $K$ common market/sector factors (or statistical **Principal Components, PCA**):
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$R_{i,t} = \sum_{k=1}^{K} \beta_{i,k}\, F_{k,t} + \varepsilon_{i,t}, \qquad X_{i,t} = \sum_{s \le t} \varepsilon_{i,s} \sim \text{OU}(\theta_i, \mu_i, \sigma_i)$$
+
+</div>
+
+The cumulative idiosyncratic residual $X_{i,t}$ is modeled as an Ornstein–Uhlenbeck process, generating a standardized **`s-score`** across 500+ equities simultaneously—eliminating single-name counterparty risk on the hedge leg.
+
+---
+
+## The Mathematical Foundation: I(1) to I(0), Engle–Granger & Ornstein–Uhlenbeck
+
+### Correlation vs. Cointegration
+* **Correlation** measures whether two return series move in the same direction *today* ($\text{Corr}(\Delta \ln P_A, \Delta \ln P_B)$). Two stocks can have `+0.90` correlation if Stock A gains `+1.5%` every time Stock B gains `+1.0%`—yet their price spread will drift to infinity!
+* **Cointegration** (*Engle & Granger, 1987*) is a much stronger property. Individual log-prices $\ln P_{A,t}$ and $\ln P_{B,t}$ are **integrated of order 1**, written $I(1)$ (their levels wander, while their first differences are stationary). They are **cointegrated** if there exists a hedge ratio $\beta$ such that their linear combination is **stationary, $I(0)$**:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$S_t = \ln P_{A,t} - \alpha - \beta \ln P_{B,t} \sim I(0)$$
+
+</div>
+
+![The Core Distinction: Correlation Measures Direction; Cointegration Measures the Leash](assets/pr01_corr_vs_coint_concept.png)
+
+Look at the real `2024–2026` data above:
+* **`CEG / VST` (Left):** High correlation (`0.80`) **and** cointegrated (Engle–Granger ADF $t = -3.46 < -3.34$ critical value). The spread oscillates repeatedly around zero.
+* **`CRM / NOW` (Right):** High correlation (`0.73`), yet **fails** cointegration ($t = -2.63$). Correlation alone is a trap.
+
+### Engle–Granger Two-Step & Johansen Tests
+To test stationarity formally:
+1. **Engle–Granger Two-Step (Bivariate):** Regress $\ln P_{A,t} = \alpha + \beta \ln P_{B,t} + S_t$ via OLS, then run an **Augmented Dickey–Fuller (ADF)** unit-root test on the residual $S_t$:
+   $$\Delta S_t = \gamma S_{t-1} + \sum_{k=1}^{p} \delta_k \Delta S_{t-k} + \varepsilon_t$$
+   Because $\beta$ was estimated from the same sample, standard Dickey–Fuller critical values are too loose—you must use **MacKinnon / Engle–Granger critical values** (`-3.90` at 1%, **`-3.34` at 5%**, `-3.04` at 10%).
+2. **Johansen Trace / Eigenvalue Test (Multivariate):** Extends cointegration to baskets of $N \ge 3$ assets (e.g., `CEG + VST + NRG + ETN`) and eliminates the Engle–Granger asymmetry where regressing $A$ on $B$ can give a different result than regressing $B$ on $A$.
+
+### Ornstein–Uhlenbeck (OU) Stochastic Process & Half-Life
+Once a spread passes stationarity, its continuous-time dynamics follow an **Ornstein–Uhlenbeck (OU) process**:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$dS_t = \theta (\mu - S_t)\,dt + \sigma\,dW_t, \qquad \mathbb{E}[S_t \mid S_0] = \mu + (S_0 - \mu)e^{-\theta t}, \qquad t_{1/2} = \frac{\ln 2}{\theta} \approx -\frac{\ln 2}{\ln(1 + \gamma)}$$
+
+</div>
+
+The **Half-Life ($t_{1/2}$)** is the expected number of trading days for a spread dislocation to close halfway back to its mean:
+* **$t_{1/2} < 5$ days:** Too fast—dominated by bid-ask bounce and microstructure noise; transaction costs eat the edge.
+* **$5 \le t_{1/2} \le 30$ days:** **The institutional sweet spot**—fast enough to compound capital turnover, slow enough to survive execution friction.
+* **$t_{1/2} > 60$ days:** Dead capital—your margin sits locked for months while structural-break risk accumulates.
+
+![Ornstein–Uhlenbeck Theory: Why Half-Life Dictates Capital Efficiency](assets/pr02_ou_halflife_theory.png)
+
+### Measuring Mean Reversion Directly: The Hurst Exponent (H) & Variance Ratio Test
+Beyond ADF unit-root tests, quantitative researchers use two non-parametric diagnostics to verify whether a time series genuinely reverts or quietly trends:
+
+1. **The Hurst Exponent ($H \in (0, 1)$):** Measures how the variance of a spread's increments scales with holding lag $\tau$:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\text{Var}\!\left(S_{t+\tau} - S_t\right) \propto \tau^{2H}, \qquad \text{VR}(q) = \frac{\text{Var}\!\left(S_{t+q} - S_t\right)}{q \cdot \text{Var}\!\left(S_{t+1} - S_t\right)}$$
+
+</div>
+
+* **$H < 0.5$ ($\text{VR}(q) < 1$):** **Anti-persistent / Mean-Reverting**—variance grows *slower* than linear time because shocks pull back toward equilibrium.
+* **$H = 0.5$ ($\text{VR}(q) = 1$):** **Geometric Brownian Motion / Pure Random Walk**.
+* **$H > 0.5$ ($\text{VR}(q) > 1$):** **Persistent / Trending**—variance explodes faster than linear time; trading mean reversion here guarantees ruin.
+
+2. **Lo–MacKinlay Variance Ratio Test (*Lo & MacKinlay, 1988*):** Formally tests the null hypothesis $\text{VR}(q) = 1$ across multi-day horizons $q = 2\text{–}40$ days.
+
+![Measuring Mean Reversion: The Hurst Exponent & Lo–MacKinlay Variance Ratio](assets/pr11_hurst_and_variance_ratio.png)
+
+Empirical `2024–2026` measurements confirm the cointegration funnel independently: **`ETN / VRT` exhibits $H = 0.41$** and **`CEG / VST` exhibits $H = 0.47$** (both strictly below `0.50`, with Variance Ratios decaying smoothly below `1.0`), whereas **`BE / GEV` exhibits $H = 0.56$**—a **trending, persistent spread**, explaining mathematically why static mean reversion on `BE / GEV` suffered a `-47.1%` drawdown!
+
+---
+
+## The 6-Point Institutional Pairs Screening Checklist (10 Niche 2026 Pairs)
+
+Instead of recycling tired `NVDA/AMD` or `KO/PEP` textbook examples, I screened **10 niche 2026 pairs** across AI Power, Data-Center Cooling, Agentic SaaS, Inference ASICs, and Market Structure (`2024–2026`, `745` trading days) through a strict **6-point institutional funnel**:
+
+1. **Same sector + shared economic cash-flow driver?**
+2. **Daily return correlation $\ge 0.80$?**
+3. **Engle–Granger cointegration $p < 0.05$ ($t < -3.34$)?**
+4. **Spread visually & statistically stationary (ADF pass)?**
+5. **Ornstein–Uhlenbeck half-life in `5–30 days`?**
+6. **Short borrow available + low General Collateral (GC) fee (< 1%)?**
+
+![The 6-Point Institutional Pairs Funnel: Screening 10 Niche 2026 Pairs](assets/pr03_screening_funnel_10pairs.png)
+
+| Pair | 2026 Theme | Daily Corr | OLS $\beta$ | EG ADF $t$ | Coint (5%) | Half-Life | Borrow Tier | **6-Point Verdict** |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`GOOGL / GOOG`** | Dual Share Class *(Control)* | **`1.00`** | `1.02` | **`-5.00`** | **PASS** | **`9.3 d`** | GC (~0.3%) | **6/6 PASS** *(friction-limited)* |
+| **`ETN / VRT`** | AI Power Dist. vs. Liquid Cooling | **`0.80`** | **`0.26`** | **`-3.73`** | **PASS** | **`18.6 d`** | GC (~0.5%) | **6/6 PASS** *(needs dynamic $\beta$)* |
+| **`CEG / VST`** | Nuclear vs. Merchant AI Power | **`0.80`** | `0.63` | **`-3.46`** | **PASS** | **`21.5 d`** | GC (~0.5%) | **6/6 PASS** *(anchor pair)* |
+| **`ANET / CSCO`** | AI Networking | `0.50` | `0.97` | `-3.31` | 10% Border | `27.4 d` | GC | Fail (low corr) |
+| **`NVDA / VRT`** | AI GPUs vs. Cooling | `0.64` | `0.60` | `-3.05` | 10% Border | `36.3 d` | GC | Fail (slow $t_{1/2}$) |
+| **`CRM / NOW`** | Agentic SaaS | `0.73` | `0.65` | `-2.63` | **FAIL** | `38.3 d` | GC | **FAIL** *(high-corr trap)* |
+| **`BE / GEV`** | Fuel Cells vs. Gas Turbines | `0.46` | `1.76` | `-1.97` | **FAIL** | `68.1 d` | Moderate | **FAIL** *(narrative trap)* |
+| **`PLTR / ACN`** | AI Disruption | `0.17` | `-1.84` | `-1.83` | **FAIL** | `105.9 d` | GC | **FAIL** *(structural divergence)* |
+| **`AVGO / MRVL`** | AI Inference ASICs | `0.60` | `0.60` | `-1.70` | **FAIL** | `128.3 d` | GC | **FAIL** *(drifting)* |
+| **`COIN / CME`** | Crypto vs. Legacy Exchange | `-0.01` | `-0.19` | `-1.63` | **FAIL** | `71.3 d` | GC | **FAIL** *(unrelated)* |
+
+**Three Critical Observations From the Funnel:**
+* **7 of 10 trendy narratives failed.** Most notably, `BE / GEV` (*Bloom Energy fuel cells vs. GE Vernova gas turbines*) sounds like a compelling AI-power pair—yet its ADF $t$-stat (`-1.97`) and `68.1-day` half-life fail miserably.
+* **Beta asymmetry on `ETN / VRT` (`β = 0.26`):** Vertiv moves ~3–4× faster than Eaton. Trading naive `\$1` long `ETN` vs. `\$1` short `VRT` leaves you massively exposed to directional `VRT` beta—you *must* beta-weight the legs.
+* **`GOOGL / GOOG` is a control, not "free money":** Its `9.3-day` half-life is textbook perfection, yet as Section 5 proves empirically, the spread is so tight (`max $5.13`) that retail commissions and borrow fees erase it completely.
+
+---
+
+## Dynamic Hedge Ratios: Static OLS vs. The State-Space Kalman Filter
+
+In live markets, the true equilibrium hedge ratio $\beta_t$ is rarely constant over multiple years. Using **static OLS** freezes $\beta$ at its in-sample value; using **rolling 60-day OLS** introduces artificial "window-edge" jumps whenever a 60-day-old earnings shock drops out of the lookback window.
+
+The institutional solution is a **2-state Linear Kalman Filter** treating the intercept and hedge ratio $\theta_t = [\alpha_t, \beta_t]^\top$ as latent state variables evolving as a random walk:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\theta_t = \theta_{t-1} + \omega_t \quad (\omega_t \sim \mathcal{N}(0, Q)), \qquad y_t = x_t^\top \theta_t + \nu_t \quad (\nu_t \sim \mathcal{N}(0, R))$$
+
+</div>
+
+At every bar $t$, the filter predicts $\hat{\theta}_{t|t-1}$, computes the **innovation (spread forecast error)** $e_t = y_t - x_t^\top \hat{\theta}_{t|t-1}$, and updates $\hat{\theta}_t$ via the **Kalman Gain** $K_t$ using strictly causal data (**zero look-ahead**):
+
+![Online State-Space Estimation: The Kalman Filter Pairs Architecture](assets/pr09_kalman_architecture_diagram.png)
+
+### Case Study 1: `CEG / VST` (AI Power Producers)
+![AI Power Pair Case Study: Constellation (CEG) vs. Vistra (VST)](assets/pr04_ceg_vst_zscore_signals.png)
+
+### Case Study 2: `ETN / VRT` (Why Static OLS Fails When Beta Shifts)
+![Dynamic Hedge Ratios: Kalman Filter vs. Static OLS on Eaton / Vertiv](assets/pr05_etn_vrt_beta_and_kalman.png)
+
+### Case Study 3: `GOOGL / GOOG` (Why Dual-Class Spreads Are Market-Maker Territory)
+![The Control Benchmark: GOOGL / GOOG Voting-Rights Spread & Friction Reality](assets/pr06_googl_goog_control_pair.png)
+
+---
+
+## Strict Out-of-Sample Z-Score Backtest (`2025–2026`)
+
+To eliminate in-sample selection bias, I tested **strictly Out-of-Sample (`2025-01-02` to `2026-12-18`)** with:
+* **Rules:** Enter when $|z_t| > 2.0$ (and $< 3.5$), exit when $|z_t| < 0.5$, **structural-break stop-loss** at $|z_t| > 3.5$.
+* **Execution:** Strictly lagged `t−1` signals and `t−1` hedge ratios, dollar-normalized gross notional (`1 + |β|`), **5 bps per leg** (`10 bps` round-trip) commission/slippage, and **0.5% annualized General Collateral (GC) short-borrow fee**.
+
+![Out-of-Sample Proof: Passing Pairs vs. Narrative Traps](assets/pr07_oos_backtest_winners_vs_traps.png)
+
+### Optimal Stopping Theory: Why "z = 2.0" Is Only a Heuristic (*Bertram, 2010*; *Leung & Li, 2015*)
+Most retail scripts hard-code entry at $z = 2.0$ and exit at $z = 0.0$. In stochastic control theory, **Bertram (2010)** and **Leung & Li (2015)** solved the exact **optimal stopping problem** for an Ornstein–Uhlenbeck process subject to transaction cost $c$: maximizing expected return per unit time $\mu(a, m) = \frac{(m - a) - c}{\mathbb{E}[\tau_{a \to m}] + \mathbb{E}[\tau_{m \to a}]}$.
+* **Enter too tight ($z < 1.0$):** Expected first-passage time $\mathbb{E}[\tau]$ is short, but execution costs $c$ consume the tiny gross spread.
+* **Enter too wide ($z > 2.8$):** Each trade captures a large move, but waiting time $\mathbb{E}[\tau]$ grows exponentially with $e^{z^2 / 2}$—leaving capital idle and amplifying structural-break risk.
+* **Higher transaction costs shift the optimal entry threshold $z^*$ outward**—meaning a high-cost retail account must trade *wider* thresholds than an institutional prime-brokerage desk:
+
+![Optimal Entry Thresholds: Balancing Signal Frequency Against Execution Friction](assets/pr12_optimal_threshold_surface.png)
+
+| Pair (`2025–2026` OOS, Net of TC + 0.5% Borrow) | Checklist | Kalman CAGR | **Kalman Sharpe** | Kalman MaxDD | Static 2024 OLS Sharpe | OOS Trades |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`ETN / VRT`** *(Power vs. Cooling)* | **PASS** | **+10.39%** | **+0.85** | **-10.4%** | `-0.23` *(failed!)* | 9 |
+| **`CEG / VST`** *(Nuclear vs. Merchant)* | **PASS** | +3.73% | +0.38 | -16.9% | **`+1.03`** *(+15.7% CAGR!)* | 10 |
+| **`GOOGL / GOOG`** *(Dual Share Class)* | **PASS** | **-0.76%** | **-0.73** | -2.2% | `-4.76` | 10 |
+| **`BE / GEV`** *(Fuel Cell vs. Turbine)* | **FAIL** | +11.07% | +0.48 | **-30.5%** | **`-1.12`** *(-47.1% DD!)* | 5 |
+| **`CRM / NOW`** *(Agentic SaaS)* | **FAIL** | +14.72% | +1.14 | -13.4% | +0.65 | 8 |
+
+<Callout variant="important">
+**Three Nuanced, Desk-Level Lessons From the Real OOS Table:**
+1. **Kalman vs. Static OLS Is Not One-Size-Fits-All:** On `ETN / VRT` (where beta drifted), Kalman rescued the trade (`-0.23 → +0.85` Sharpe). On `CEG / VST` (where the economic link stayed rock-solid), **Static 2024 OLS (`+1.03` Sharpe, `-8.3%` MaxDD) beat Kalman (`+0.38`)** because an overly fast Kalman filter can absorb part of a true mean-reverting spread into $\beta_t$, attenuating the entry signal!
+2. **`GOOGL / GOOG` Proves Friction Kills Tiny Spreads:** Gross 0 bps delivered `+0.43` Sharpe (`+0.40%` CAGR). Adding just 5 bps/leg + 0.5% borrow flipped it to **`-0.73` Sharpe (`-0.76%` CAGR)**. Only market makers earning maker rebates can trade dual-class spreads profitably.
+3. **Why `BE / GEV` Is Dangerous & Why `CRM / NOW` Worked Locally:** Static OLS on `BE / GEV` suffered a **`-47.1%` drawdown** (`-1.12` Sharpe), and even Kalman endured `-30.5%` MaxDD on 32.6% vol. Meanwhile, `CRM / NOW` failed global Engle–Granger yet worked locally under Kalman (`+1.14` Sharpe)—showing adaptive filters can harvest local mean reversion at the cost of higher structural-break risk.
+</Callout>
+
+---
+
+## Where Stat-Arb Dies in Production: Borrow Fees, Earnings & Crowding
+
+### 6A. Short-Borrow Fee Sensitivity (`0%` → `10%` HTB)
+Every pairs trade carries a short leg. If your short leg goes **Hard-to-Borrow (HTB)** at 5–10% annualized, the daily borrow bleed destroys a marginal spread:
+
+![Production Friction: Short-Borrow Fee Sensitivity Across Passing Pairs](assets/pr08_borrow_fee_kill_switch.png)
+
+* `ETN / VRT` stays solidly positive even at **5% HTB**, whereas `GOOGL / GOOG` is already negative at **0.5% GC**. Checking live stock-loan availability *before* deploying capital is non-negotiable.
+
+### 6B. Earnings Gaps, Crowding & The Multi-Pair Book
+Two final production rules separate surviving stat-arb pods from blow-ups:
+1. **Flatten Before Earnings:** Quarterly guidance releases are discrete fundamental jumps—the exact event that snaps an $I(0)$ leash into an $I(1)$ trend. Real desks flatten or halve pair notionals 1–2 days before either leg reports.
+2. **Crowding & Portfolio Diversification (*Khandani & Lo, 2011*):** During the August 2007 Quant Quake, crowded stat-arb desks liquidated identical pairs simultaneously, causing temporary 6-sigma divergences across *unrelated* pairs. Combining multiple low-correlation pairs into an inverse-volatility weighted book dampens idiosyncratic shocks and keeps equity beta near zero:
+
+![Portfolio Effect: Market-Neutral Stat-Arb Book vs. Nasdaq-100](assets/pr10_portfolio_3pair_statarb.png)
+
+Across `2025–2026` OOS, the 3-pair inverse-vol book achieved **`+0.52` Sharpe**, **`2.08%` annualized volatility**, **`-2.08%` MaxDD**, and a **`+0.08` correlation to `QQQ`** (virtually zero market beta!). Note also a practical sizing lesson: because inverse-volatility weighting assigns heavy weight to ultra-low-vol `GOOGL / GOOG` (`1.0%` vol), a production desk would exclude friction-killed dual-class controls and run `CEG / VST` + `ETN / VRT` at a 10% volatility target.
+
+---
+
+### References, Methodology & Disclosures
+
+* Avellaneda, M., & Lee, J.-H. (2010). Statistical arbitrage in the US equities market. *Quantitative Finance*, 10(7), 761–782. https://doi.org/10.1080/14697680903124632
+* Bertram, W. K. (2010). Analytic solutions for optimal statistical arbitrage trading. *Physica A: Statistical Mechanics and its Applications*, 389(11), 2234–2243. https://doi.org/10.1016/j.physa.2010.01.045
+* De Bondt, W. F. M., & Thaler, R. (1985). Does the stock market overreact? *The Journal of Finance*, 40(3), 793–805. https://doi.org/10.1111/j.1540-6261.1985.tb05004.x
+* Engle, R. F., & Granger, C. W. J. (1987). Co-integration and error correction: Representation, estimation, and testing. *Econometrica*, 55(2), 251–276. https://doi.org/10.2307/1913236
+* Gatev, E., Goetzmann, W. N., & Rouwenhorst, K. G. (2006). Pairs trading: Performance of a relative-value arbitrage rule. *The Review of Financial Studies*, 19(3), 797–827. https://doi.org/10.1093/rfs/hhj020
+* Jegadeesh, N. (1990). Evidence of predictable behavior of security returns. *The Journal of Finance*, 45(3), 881–898. https://doi.org/10.1111/j.1540-6261.1990.tb05110.x
+* Johansen, S. (1991). Estimation and hypothesis testing of cointegration vectors in Gaussian vector autoregressive models. *Econometrica*, 59(6), 1551–1580. https://doi.org/10.2307/2938278
+* Khandani, A. E., & Lo, A. W. (2011). What happened to the quants in August 2007? Evidence from factors and transactions data. *Journal of Financial Markets*, 14(1), 1–46. https://doi.org/10.1016/j.finmar.2010.07.005
+* Lehmann, B. N. (1990). Fads, martingales, and market efficiency. *The Quarterly Journal of Economics*, 105(1), 1–28. https://doi.org/10.2307/2937816
+* Leung, T., & Li, X. (2015). Optimal mean reversion trading with transaction costs and stop-loss exit. *International Journal of Theoretical and Applied Finance*, 18(3), 1550020. https://doi.org/10.1142/S021902491550020X
+* Lo, A. W., & MacKinlay, A. C. (1988). Stock market prices do not follow random walks: Evidence from a simple specification test. *The Review of Financial Studies*, 1(1), 41–66. https://doi.org/10.1093/rfs/1.1.41
+* Poterba, J. M., & Summers, L. H. (1988). Mean reversion in stock prices: Evidence and implications. *Journal of Financial Economics*, 22(1), 27–59. https://doi.org/10.1016/0304-405X(88)90021-9
+* Vidyamurthy, G. (2004). *Pairs trading: Quantitative methods and analysis*. John Wiley & Sons.
+
+**Methodology & Disclosures:** Daily adjusted close prices (`2024-01-02` to `2026-12-18`, `745` trading days) sourced via Yahoo Finance. The Kalman filter ($\delta = 10^{-4}$, $R = 10^{-3}$) runs strictly causally with lagged `t−1` signals and hedge ratios; OOS evaluation runs `2025-01-02` to `2026-12-18` with 5 bps/leg transaction costs and 0.5% annualized short-borrow fee (excluding T-bill rebate on short cash proceeds). This article is for quantitative research and educational purposes only and does not constitute investment or trading advice.

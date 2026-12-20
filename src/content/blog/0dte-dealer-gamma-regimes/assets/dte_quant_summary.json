@@ -1,0 +1,72 @@
+{
+  "live_gex": {
+    "SPY": {
+      "spot": 719.14,
+      "expiry": "2026-12-18",
+      "call_wall": 720.0,
+      "put_wall": 720.0,
+      "net_gex_M": -255.77
+    },
+    "QQQ": {
+      "spot": 667.39,
+      "expiry": "2026-12-18",
+      "call_wall": 670.0,
+      "put_wall": 665.0,
+      "net_gex_M": 2458.71
+    }
+  },
+  "intraday": {
+    "SPY": {
+      "overall_5m_autocorr": -0.0109,
+      "open_vol_pct": 21.33,
+      "midday_vol_pct": 15.0,
+      "close_vol_pct": 17.29
+    },
+    "QQQ": {
+      "overall_5m_autocorr": -0.0045,
+      "open_vol_pct": 35.11,
+      "midday_vol_pct": 21.03,
+      "close_vol_pct": 23.46
+    }
+  },
+  "era_shift": {
+    "SPY": {
+      "pre_hl_mean_pct": 1.228,
+      "post_hl_mean_pct": 1.166,
+      "pre_intra_var_share": 50.0,
+      "post_intra_var_share": 64.1
+    },
+    "QQQ": {
+      "pre_hl_mean_pct": 1.577,
+      "post_hl_mean_pct": 1.583,
+      "pre_intra_var_share": 57.3,
+      "post_intra_var_share": 62.4
+    }
+  },
+  "backtest": {
+    "SPY_Regime": {
+      "CAGR": 0.0566,
+      "Vol": 0.1284,
+      "Sharpe": 0.4932,
+      "MaxDD": -0.1701
+    },
+    "SPY_BH": {
+      "CAGR": 0.0874,
+      "Vol": 0.1764,
+      "Sharpe": 0.563,
+      "MaxDD": -0.2536
+    },
+    "QQQ_Regime": {
+      "CAGR": 0.0407,
+      "Vol": 0.1807,
+      "Sharpe": 0.3115,
+      "MaxDD": -0.2707
+    },
+    "QQQ_BH": {
+      "CAGR": 0.1101,
+      "Vol": 0.2384,
+      "Sharpe": 0.5572,
+      "MaxDD": -0.3525
+    }
+  }
+}

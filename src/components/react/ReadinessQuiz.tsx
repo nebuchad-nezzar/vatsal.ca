@@ -130,15 +130,17 @@ export default function ReadinessQuiz() {
       const acqSource = typeof window !== 'undefined' ? localStorage.getItem('v_acq_source') || 'Direct' : 'Direct';
       const currentPath = typeof window !== 'undefined' ? window.location.pathname : '/';
 
-      // Submit to backend newsletter/subscribe route
-      await fetch('/api/newsletter/subscribe', {
+      // Submit to dedicated readiness assessment endpoint (auto-subscribes lead + sends standalone diagnostic report)
+      await fetch('/api/readiness-assessment', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email,
           fullName: name,
           company,
-          role: roleTitle || roleTrack,
+          role: roleTitle || (roleTrack === 'business' ? 'Executive / Founder' : 'CTO / Quant Lead'),
+          roleTrack: roleTrack || 'business',
+          scorePercent,
           readinessScore: `${scorePercent}%`,
           answers,
           source: acqSource,

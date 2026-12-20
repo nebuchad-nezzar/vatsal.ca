@@ -1,94 +1,112 @@
 ---
-title: 'Load Balancer'
-description: 'The unsung heroes ensuring your apps never skip a beat!'
+title: 'Load Balancers: L4, L7 & Tail-Latency Routing'
+description: 'Round-robin looks fair on a whiteboard—until one slow server turns your p99 latency into a ten-second outage.'
 date: 2025-08-15
-tags: ['System-Design']
-image: 'assets/banner.png'
+tags: ['System-Design', 'Distributed Systems', 'Infrastructure', 'Load Balancing']
+image: 'assets/banner.jpg'
 authors: ['enscribe']
 ---
 
-import { Code } from 'astro-expressive-code/components'
-import Challenge from '@/components/mdx/Challenge.astro'
-import StaticTweet from '@/components/mdx/StaticTweet.astro'
+import Callout from '@/components/Callout.astro'
 
+Every production backend eventually hits the same wall: a single server cannot absorb unbounded traffic, and even if it could, one kernel panic or bad deploy would take the entire product offline. Horizontal scaling solves capacity by placing $N$ identical servers behind a single entry point—and the component that decides *which* server handles *which* request without creating bottlenecks is the **Load Balancer**.
+
+At a glance, load balancing sounds trivial: sit in front of a pool of servers and deal out requests one by one. In live production systems—whether serving 100 million consumer API calls or routing WebSocket market-data feeds across trading engines—load balancing is really a **tail-latency and failure-isolation problem**.
+
+This primer walks cleanly through how load balancers actually work under the hood: **Layer 4 vs. Layer 7 packet mechanics**, **why naive Round-Robin collapses under a single degraded server**, **modern routing algorithms (Least-Connections, Power of Two Choices, Peak EWMA)**, and **how to prevent the load balancer itself from becoming a single point of failure**.
 
 ---
-## Introduction
 
-Lets say you created an algorithm/product and bunch of VCs or investors like your built, and after some rounds of negotiation, decides to fund you.
-The basic idea is that, there is an user X has a phone and wants you to fetch your algorithm, get a result and everytime they do that they give you money on a monthly subscription based model.
-Now keeping the money matter aside and the sales-marketing shenanigans everything asides. Now the question raises is that, what as a Software Engineer you do to create a facility that is fit enough serve for 100 million users?
+## What a Load Balancer Actually Does
 
-The algorithm needs to run for your customers happy and you to be happy in turn, without any latency issues, being the operative word. 
+A load balancer sits between clients and your backend server pool as a **reverse proxy** advertising a single **Virtual IP (VIP)**. Clients never know how many servers live behind that VIP—whether you scale from 2 nodes to 200 nodes or pull a sick machine out of rotation for maintenance, the client's connection target never changes.
 
-Now, suppose you're getting thousand and thousand of request each day and as a startup. A single server will not able serve your increasing customer base. So to scale-up, you bring another server,but doing so will give you a roadblock,
-that where should the request should go, to the first or to your new server.
-At the bare minimum level, if you have 'N' servers, we want to balance the load on all the servers to process the requests seamlessly. This processing is known as Load Balancing.
+In practice, a modern load balancer performs four distinct jobs simultaneously:
+1. **Traffic Distribution:** Spreads concurrent connections across healthy backends to maximize throughput and prevent queue buildup.
+2. **Failure Isolation (Health Checking):** Continuously probes backends and ejects unresponsive or error-prone instances before users see timeouts.
+3. **TLS Termination & Edge Offload:** Absorbs expensive cryptographic handshakes, HTTP/2 multiplexing, gzip/Brotli compression, and rate limiting so application workers spend CPU on business logic.
+4. **Zero-Downtime Operations:** Enables blue/green deploys, canary rollouts (`5%` of traffic to `v2`), and graceful connection draining.
 
-A Load Balancer acts as a 'traffic manager' or reverse proxy as it acts between the application server layer and the in turn and distributes network or application traffic across servers. By sitting in front of servers and routing client requests all across the servers
-are capable of fulfilling those requests in way such that it maximises the speed and capacity and ensures that there's no deadlock in the system, which could degrade the performance the overall system, basically achieving low-latency and increase in performance.
-Load balancers are used to increase the capacity of concurrent users. So, If a server goes down, then the load balancer redirects the traffic to the remaining servers.
+---
 
-It works on server load balancing or SLB for short. It is design for pool of application servers within a single site or local network area (LAN).Load Balancers are used to provide availablilty and scalability to the application.
-It presents a virtual IP addess representing the application to the client. The client connects to the vIP and the load balancer makes a determination through the algorithms to send the connnection to a specific application
-instance in a server.The Load balancer performs content switching, it also provide content-based security like web-based application firewalls (WAF) and authentication enhancements like two factor authentication (2FA).
+## Layer 4 vs. Layer 7: Speed vs. Intelligence
 
-In contrast, software load balancing runs on virtual machines (VMs) or white box servers, most likely as a function of an application delivery controller (ADC).
-ADCs typically offer additional features, like caching, compression, traffic shaping, etc. Popular in cloud environments, virtual load balancing can offer a high degree of flexibility -- for example, enabling users to automatically scale up or down to mirror traffic spikes or decreased network activity.
+Load balancers are classified by which layer of the **OSI networking model** they inspect before making a routing decision: **Layer 4 (Transport)** or **Layer 7 (Application)**.
 
-The Load balancers generally operate on diiferent layers of the OSI network layer model, mostly at Layer 4 and Layer 7.
+![Layer 4 vs. Layer 7 Load Balancing Architecture](assets/lb01_l4_vs_l7_architecture.png)
 
-### Layer 4
+### Layer 4 Load Balancing (TCP / UDP)
+A **Layer 4 load balancer** (such as Linux **IPVS**, **AWS Network Load Balancer**, or **Google Maglev**) operates strictly on the TCP/UDP packet header—the **4-tuple** `(Source IP, Source Port, Destination IP, Destination Port)`. It **never decrypts TLS** and **never reads HTTP URLs, headers, or JSON bodies**.
 
-The 4th layer is the transport layer, that has user datagram protocol (UDP) and transmission control protocol (TCP). For the internet traffic specifically, it makes decision onthe source and destination of IP address and ports recorded in the packet header, without considering the contents of the packet.
+* **How packets move:** When a client sends a `TCP SYN` to the VIP, the L4 balancer picks a backend server and either rewrites the destination IP (**NAT**) or rewrites only the destination MAC address so the backend replies directly to the client (**DSR — Direct Server Return**), bypassing the load balancer completely on the high-bandwidth response path.
+* **The Trade-off:** Because it forwards raw packets at kernel/NIC speed without opening a second TCP connection, L4 handles **millions of connections per second** with **sub-100-microsecond overhead**. The catch: once a TCP connection is pinned to a backend, every single request over that persistent HTTP/2 or WebSocket connection stays glued to that exact same server—and L4 cannot route `/orders` differently from `/static`.
 
-Today the 'layer 4 balancers' most commonly refers to a deployment where the load balancer's IP address is the one advertised to the clients for website service, via DNS. As a result , clients record the load balancers address as the destination Ip in other requests.
+### Layer 7 Load Balancing (HTTP / gRPC / WebSockets)
+A **Layer 7 load balancer** (such as **Envoy**, **NGINX**, **HAProxy**, or **AWS ALB**) acts as a full **application-level reverse proxy**. It terminates the client's TCP and TLS connection at the edge, parses the full HTTP request (path, host, headers, cookies, JWTs, gRPC methods), selects the optimal upstream pool, and forwards the request over a **separate, pre-warmed backend connection pool**.
 
-When the layer 4 load gets a request and make a decision, it also performs Network Address Translation (NAT) on the request packet, changing the recorded destination IP address from its own to that of the content serverit has chosen on the internal network. Similarly, before forwarding server responses to the clients, the load balancers changes the source address recorded in the packet header from the servers IP to its own. 
-The destination and source TCP port numbers recorded in the packets are sometomes also gets changed in a similar manner. 
+* **Why modern architectures run L4 *in front of* L7:** Production stacks rarely choose one or the other. Instead, they place an ultra-fast **L4 fleet (BGP Anycast + IPVS/NLB)** at the network perimeter to absorb DDoS floods and distribute raw TCP streams across a horizontally scaled tier of **L7 proxies (Envoy/NGINX)** that handle TLS termination, WAF rules, canary routing, and per-request load balancing.
 
-Layer-4 load balancing manages traffic based on network information such as protocols and application ports without requiring visibility into actual content of messages.
-This approach is effective for simple load balancing at the packet level. Messages can be forwarded efficiently, quickly, and securely because they are neither decrypted nor inspected. However, it’s not possible to route traffic based on localization rules, media type, or other more complex criteria; layer 4 load balancing cannot make content-based decisions, so it relies upon simple industry-grade algorithms such as round-robin routing.
+| Dimension | **Layer 4 (Transport)** | **Layer 7 (Application)** |
+| :--- | :--- | :--- |
+| **Visibility** | IP addresses & TCP/UDP ports only | Full HTTP path, headers, cookies, gRPC metadata |
+| **TLS / Encryption** | Pass-through (backend decrypts) | Terminated at LB (centralized cert offload) |
+| **TCP Connections** | 1 end-to-end TCP connection | 2 separate connections (client↔LB, LB↔backend) |
+| **Per-Request Routing** | No (connection-level pinning) | Yes (can multiplex HTTP/2 across backends) |
+| **Throughput & Latency** | Extreme (`10M+` PPS, `<100 μs`) | High, with CPU overhead for TLS & parsing |
+| **Best Fit** | Raw TCP/UDP, FIX gateways, DDoS perimeter | REST/gRPC APIs, microservices, canary deploys, WAF |
 
-Here the load balancers make their routing decision based on the address that has been extracted for the first few packets in the TCP stream, and do not inspect the packet content. Layer 4 balancers is mostly a hardware centric, which commonly provided by a vendor who runs a proprietary software on it. 
+---
 
-The layer-4 balancing is popular because of its architectural approach of handling the traffic when commercial hardware were not that powerful at the time as the are right now, and the interaction between the client and application server was much less complex. 
+## Routing Algorithms: Why Round-Robin Fails in Production
 
-Moreover, it requires less computation power than more sophisticated load balancering method like at layer-7.
-But as the circuit industry has done expectionally well in the past 10 years that CPU and memory are sufficiently fast and cheap that the performance advantage for layer-4 load balancing has become negligible or relevant in most of the situation.   
+Choosing *which* backend receives the next request looks interchangeable on a whiteboard—until one server in your cluster hits a JVM garbage-collection pause, a noisy cloud neighbor, or a disk I/O stall.
 
-However, to meet a broader variety of application needs, an ADC is offer to load balancing capabilities across both layer-4 and layer-7, even though layer-7 load balancers allow more intelligent routing decisions and offer more extensive functionality. In other words, layer 4 load balancing capacity remains important, even for users with sophisticated architectures.
+To see why, I ran a **discrete-event queueing simulation** (`8,000` requests arriving at `78%` aggregate utilization across **5 servers**, where **Server 4 is degraded and `3.8×` slower** than its peers):
 
-### Layer 7
+![Routing Algorithms Under a Degraded Node: p50 / p95 / p99 Latency](assets/lb02_routing_algorithms_sim.png)
 
-Layer 7 load balancer operates on the highest layer of OSI model, the Application layer. DNS, FTP, HTTP, and SMTP protocols are all at the application layer level. It manages and manipulate traffic based on a full understanding of the transaction between the client and the application server. This balancer based its routing decision on various aspects of the HTTP header and on the actual contents of the message, such as URL, the differnt form of data (like text, graphic, video).
-Taking so many dimension of information being transfered makes it expensive in terms of time and computing power.  
+| Routing Algorithm (`8,000` Requests, 1 Degraded Node) | **p50 (Median)** | **p95 Latency** | **p99 Tail Latency** | Operational Behavior |
+| :--- | :---: | :---: | :---: | :--- |
+| **Round-Robin** | `4.41 ms` | `7,811.6 ms` | **`9,760.0 ms`** | Blindly keeps feeding the slow node until its queue explodes |
+| **Power of Two Choices (P2C)** | `4.63 ms` | `20.5 ms` | **`46.0 ms`** | Samples 2 random nodes, picks fewer in-flight—`O(1)` & lock-free |
+| **Least-Connections** | `3.61 ms` | `14.7 ms` | **`34.5 ms`** | Routes to lowest active in-flight count across all nodes |
+| **Peak EWMA (Latency-Aware)** | `3.80 ms` | **`12.0 ms`** | **`17.7 ms`** | Scores nodes by `EWMA_latency × (in_flight + 1)` — **`550×` faster p99!** |
 
-Messages can be forwarded efficiently, quickly, and securely because they are neither decrypted nor inspected. However, it’s not possible to route traffic based on localization rules, media type, or other more complex criteria; layer 4 load balancing cannot make content-based decisions,
-Layer 7 load balancers terminate and distribute network traffic; decrypt and inspect messages as needed; make routing decisions that are content-based; select an appropriate upstream server based on the right criteria and initiate new TCP connections to it; and write those requests to the server—rather than merely forwarding unread traffic.
+Look at what Figure 2 (`lb02_routing_algorithms_sim.png`) reveals:
+1. **Round-Robin is blind to queue depth.** Even though 4 out of 5 servers are healthy and fast, Round-Robin stubbornly sends `20%` of all traffic to the degraded node. Its queue grows unbounded, pushing **`p99` latency to `9.76 seconds`**!
+2. **Least-Connections** adapts immediately: because requests linger longer on the slow node, its active connection count stays elevated, so new traffic naturally drains to the 4 healthy servers (`p99 = 34.5 ms`).
+3. **Power of Two Choices (P2C)** (*Mitzenmacher, 2001*): In large clusters (`100+` nodes) with multiple distributed load balancers, scanning global connection counts causes lock contention and **herd behavior** (every LB simultaneously piles onto the single lowest-load node). Picking just **2 random servers** and choosing the less busy one achieves exponentially lower maximum queue length in $O(1)$ time!
+4. **Peak EWMA** (used by Twitter Finagle, Linkerd, and Envoy): Combines **exponentially weighted moving average (EWMA) response latency** with active in-flight requests—routing around slow nodes *even when they return fast HTTP 500 errors*—cutting **`p99` to `17.7 ms`** (`550×` better than Round-Robin).
 
-Its processing incurs a performance penalty for encryption, but SSL offload functionality can largely reduce this problem. Layer 7 load balancing allows application-aware networking, enabling smarter content optimizations and load balancing decisions.
+---
 
-layer 7 load balancer can provide “sticky sessions” or server persistence by identifying unique client sessions viewing or actively injecting cookies. This enhances efficiency by sending all client requests to the same server. It can also use content caching, more easily retrieving frequently accessed items held in memory, thanks to visibility at the packet level. 
-A layer 7 load balancer can also manage protocols that reduce overhead and optimize traffic by multiplexing many requests onto a single connection—an important load balancing feature for modern organizations.
+## Health Checks, Circuit Breaking & Eliminating the Single Point of Failure
 
-Products like NGINX genreally operate at Layer 7 serve as full reverse-proxies. Rather than manage traffic on packet-by-packet basis like in Layer-4 load balancers, but here in Layer 7, it can read the request and the proxies and responses as a whole.
+If you put a single load balancer in front of 20 redundant servers, you haven't eliminated your single point of failure—you just moved it to the front door. Production systems solve both **backend failures** and **load balancer failures** with two layered mechanisms:
 
-There are appropriate use cases for layer 4 or layer 7 load balancing, despite the enhanced intelligence of routing decisions and functionality layer 7 load balancers offer. To meet an enterprise level demand for compliance, content localization, and efficiency and meet a variety of application needs while providing the best possible experience for any device, user, and location, application delivery controllers (ADCs) will ideally provide load balancing and manage traffic across layers.
+![High Availability VIP Failover and Active/Passive Health Checks](assets/lb03_health_checks_ha_failover.png)
 
-From securty standpoint, the ability to work with and inspect, layer 7 network packets also allows load balancers to become a key component of the network security infrastructure. Packets can be inspected for malicious content. Load balancers are a very important piece of modern network security for other reasons too. They provide another layer of defense on your network between the outside world and your business systems. As such they operate with your standard border security firewalls and provide strength in depth against attacks. This includes protection against DDOS flooding of the servers. The incorporation of Kemp Web Application Firewall functionality into the load balancer network inspection systems, allows common security threats associated with web page code hijacks and injections to be detected and neutralized.
+### Active vs. Passive Health Checks (Outlier Detection)
+* **Active Probes:** The load balancer periodically sends a synthetic request (`GET /healthz` every `5s`). If a server fails `3` consecutive probes, it is pulled out of rotation. *Important:* `/healthz` should verify local readiness (event loop unblocked, critical connections alive), not cascade-fail on downstream non-critical microservices.
+* **Passive Probes (Outlier Detection):** Waiting `15` seconds for three failed active probes is an eternity at `10,000` requests/sec. Passive health checking watches *live user traffic*: if a backend returns `5` consecutive `5xx` errors or TCP resets, Envoy/NGINX immediately trips a **circuit breaker** and ejects the node for an exponential backoff window (`30s → 60s → 120s`), then ramps traffic back slowly (**Slow-Start**) so cold caches don't crash on recovery.
 
+### High-Availability Load Balancers (Active-Passive VIP & BGP Anycast)
+* **Active-Passive Pair (VRRP / Keepalived):** Two load balancers share a **Floating Virtual IP (VIP)**. The Active node holds the VIP and emits sub-second heartbeats; if it dies, the Standby node claims the VIP automatically via gratuitous ARP with zero DNS propagation delay.
+* **Active-Active (ECMP + BGP Anycast):** At hyperscale, multiple L4 load balancers advertise the **exact same IP address** via BGP to top-of-rack routers, which spray packets across all active L4 nodes using **Equal-Cost Multi-Path (ECMP)** hashing—scaling ingress capacity horizontally alongside the backend tier.
 
+---
 
-## Session Persistence
+## Practical Takeaways for Production Systems
 
-Information about a user’s session is often stored locally in the browser. For example, in a shopping cart application the items in a user’s cart might be stored at the browser level until the user is ready to purchase them. Changing which server receives requests from that client in the middle of the shopping session can cause performance issues or outright transaction failure. In such cases, it is essential that all requests from a client are sent to the same server for the duration of the session. This is known as session persistence.
+* **Never default to Round-Robin** for heterogeneous workloads or anything with variable response times—use **Least-Connections**, **P2C**, or **Peak EWMA**.
+* **Pair L4 + L7:** Put L4 (`IPVS`/`NLB`) at the network edge for raw speed and DDoS absorption, and L7 (`Envoy`/`NGINX`) behind it for TLS, observability, retries, and content routing.
+* **Watch out for stateful WebSockets & sticky sessions:** L7 cookie stickiness breaks uniform load distribution and complicates deploys. Externalize session state into Redis/memcache—and when you *must* pin stateful shards or caches to specific nodes, graduate from standard load balancing to **[Consistent Hashing](/blog/consistent-hashing)**.
 
-The best load balancers can handle session persistence as needed. Another use case for session persistence is when an upstream server stores information requested by a user in its cache to boost performance. Switching servers would cause that information to be fetched for the second time, creating performance inefficiencies.
+---
 
-References:
+## References
 
--   [Wikipedia: Chinese Remainder Theorem](https://en.wikipedia.org/wiki/Chinese_remainder_theorem)
--   [Wikipedia: Primorial](https://en.wikipedia.org/wiki/Primorial)
--   [Brilliant: Chinese Remainder Theorem](https://brilliant.org/wiki/chinese-remainder-theorem/)
-
+* Eisenbud, D. E., Yi, C., Contavalli, C., Smith, C., Kononov, R., Mann-Hielscher, E., Cilingiroglu, A., Cheyney, B., Shang, W., & Hosein, J. D. (2016). Maglev: A fast and reliable software network load balancer. In *13th USENIX Symposium on Networked Systems Design and Implementation (NSDI '16)* (pp. 523–535).
+* Klein, M. (2017). *Introduction to modern network load balancing and proxying*. Envoy Proxy Engineering.
+* Mitzenmacher, M. (2001). The power of two choices in randomized load balancing. *IEEE Transactions on Parallel and Distributed Systems*, 12(10), 1094–1104. https://doi.org/10.1109/71.963420
+* Xu, A. (2020). *System design interview – An insider's guide* (Vol. 1). ByteByteGo.

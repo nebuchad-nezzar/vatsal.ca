@@ -2,19 +2,17 @@ import Timeline from './Timeline'
 
 const timelineData = [
   {
-    title: '2026',
+    title: '2025 – 2026',
     content: (
       <div>
         <h4 className="text-lg md:text-2xl font-semibold text-foreground mb-2">
-          Quantitative Researcher & AI Engineer — Hedge Fund
+          Quantitative Research Analyst & Developer — Black Swan Dexteritas
         </h4>
         <p className="text-sm md:text-base text-muted-foreground mb-4 leading-relaxed">
-          Designing and building proprietary quantitative trading systems at a tech-focused hedge fund.
-          Automating trading strategies, analyzing market data across equities, options, and crypto,
-          and driving portfolio performance through cutting-edge AI/ML models.
+          Served as the sole software engineer on a lean investment desk, migrating workflows from manual spreadsheets to an automated portfolio management, options Greek risk tracking, and execution platform across 100+ Interactive Brokers (IBKR) sub-accounts using Python (asyncio), TimescaleDB, and TypeScript. Pursuing an MSc in Financial Engineering at WorldQuant University.
         </p>
         <div className="flex flex-wrap gap-2">
-          {['Python', 'C++', 'PyTorch', 'CUDA', 'Low-Latency Systems', 'Options Pricing'].map((tag) => (
+          {['Python (asyncio)', 'TimescaleDB', 'IBKR TWS/Web API', 'TypeScript', 'Options Greeks & Volatility', 'Multi-Account Execution'].map((tag) => (
             <span key={tag} className="px-2.5 py-1 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/20">
               {tag}
             </span>
@@ -24,19 +22,17 @@ const timelineData = [
     ),
   },
   {
-    title: '2025',
+    title: '2023 – 2025',
     content: (
       <div>
         <h4 className="text-lg md:text-2xl font-semibold text-foreground mb-2">
-          MS in Data Science (AI Specialization) — Northeastern University
+          M.Sc. in Analytics (AI Specialization) — Northeastern University
         </h4>
         <p className="text-sm md:text-base text-muted-foreground mb-4 leading-relaxed">
-          Graduated with a specialization in Artificial Intelligence. Coursework spanning statistical machine learning,
-          deep learning, NLP, reinforcement learning, and large-scale data engineering. Built and published a custom Portfolio
-          Management System streamlining operations across hundreds of accounts.
+          Graduated with a specialization in Artificial Intelligence in Toronto. Focused on statistical machine learning, deep learning, quantitative modeling, NLP, and large-scale data engineering.
         </p>
         <div className="flex flex-wrap gap-2">
-          {['Machine Learning', 'NLP', 'Reinforcement Learning', 'Data Engineering', 'Research'].map((tag) => (
+          {['Machine Learning', 'Deep Learning', 'NLP & LLM Agents', 'Quantitative Modeling', 'Python & SQL'].map((tag) => (
             <span key={tag} className="px-2.5 py-1 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/20">
               {tag}
             </span>
@@ -46,19 +42,17 @@ const timelineData = [
     ),
   },
   {
-    title: '2023',
+    title: '2021 – 2023',
     content: (
       <div>
         <h4 className="text-lg md:text-2xl font-semibold text-foreground mb-2">
-          Blockchain Systems & Published Research
+          Software Engineer — HexaWind & HexaForce (Hexaware)
         </h4>
         <p className="text-sm md:text-base text-muted-foreground mb-4 leading-relaxed">
-          Built scalable blockchain systems including an e-wallet project that led to a published technical paper
-          on concurrency control. Explored distributed consensus mechanisms, cryptographic protocols, and
-          high-throughput transaction processing architectures.
+          Engineered a high-throughput transaction concurrency engine handling 100,000+ daily transactions (+60% settlement speed) across 120,000+ multi-currency wallets, and co-architected a low-latency MQTT vehicle telemetry pipeline (-40% latency, +50% peak throughput).
         </p>
         <div className="flex flex-wrap gap-2">
-          {['Blockchain', 'Distributed Systems', 'Concurrency Control', 'Cryptography', 'Published Paper'].map((tag) => (
+          {['Distributed Systems', 'Concurrency Control', 'Multi-Asset Wallets', 'MQTT Telemetry', 'Published Research'].map((tag) => (
             <span key={tag} className="px-2.5 py-1 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/20">
               {tag}
             </span>
@@ -68,19 +62,17 @@ const timelineData = [
     ),
   },
   {
-    title: '2021',
+    title: '2016 – 2021',
     content: (
       <div>
         <h4 className="text-lg md:text-2xl font-semibold text-foreground mb-2">
-          BEng in Information Technology — Manipal University
+          B.E. in Information Technology — Manipal University
         </h4>
         <p className="text-sm md:text-base text-muted-foreground mb-4 leading-relaxed">
-          Completed undergraduate studies in Information Technology with a strong foundation in algorithms,
-          data structures, database systems, and software engineering. Early explorations into quantitative
-          methods and financial markets that would shape the career trajectory ahead.
+          Completed undergraduate studies in Information Technology with a foundation in algorithms, data structures, database systems, and concurrency control—culminating in a peer-reviewed publication on e-wallet transaction concurrency.
         </p>
         <div className="flex flex-wrap gap-2">
-          {['Algorithms', 'Data Structures', 'Software Engineering', 'Databases', 'Quantitative Methods'].map((tag) => (
+          {['Algorithms & Data Structures', 'Database Systems', 'Concurrency Control', 'Software Engineering'].map((tag) => (
             <span key={tag} className="px-2.5 py-1 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/20">
               {tag}
             </span>

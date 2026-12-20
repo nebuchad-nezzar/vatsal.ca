@@ -1,31 +1,389 @@
 ---
-import { Tweet } from 'react-tweet'
-import type { TweetProps } from 'react-tweet'
-
-interface Props extends Omit<TweetProps, 'id'> {
-  id: string
+interface Props {
+  id?: string
+  url?: string
+  showMetrics?: boolean
 }
 
-const { id, ...props } = Astro.props
+interface FxPhoto {
+  url: string
+  width?: number
+  height?: number
+  altText?: string
+}
+
+interface FxVideo {
+  url: string
+  thumbnail_url?: string
+  width?: number
+  height?: number
+}
+
+interface FxTweet {
+  id: string
+  url: string
+  text: string
+  created_at?: string
+  created_timestamp?: number
+  replies?: number
+  retweets?: number
+  likes?: number
+  views?: number
+  author: {
+    name: string
+    screen_name: string
+    avatar_url?: string
+    url?: string
+    verification?: {
+      verified?: boolean
+      type?: string | null
+    }
+  }
+  media?: {
+    photos?: FxPhoto[]
+    videos?: FxVideo[]
+  }
+  quote?: FxTweet
+}
+
+const { id, url, showMetrics = false } = Astro.props
+
+function extractTweetInfo(rawId?: string, rawUrl?: string): {
+  tweetId: string
+  canonicalUrl: string
+} {
+  const candidate = (rawId ?? rawUrl ?? '').trim()
+  if (/^\d+$/.test(candidate)) {
+    return {
+      tweetId: candidate,
+      canonicalUrl: `https://x.com/i/status/${candidate}`,
+    }
+  }
+  const match = candidate.match(
+    /(?:x\.com|twitter\.com)\/([A-Za-z0-9_]+)\/status\/(\d+)/i,
+  )
+  if (match) {
+    return {
+      tweetId: match[2],
+      canonicalUrl: `https://x.com/${match[1]}/status/${match[2]}`,
+    }
+  }
+  const fallbackMatch = candidate.match(/status\/(\d+)/i)
+  if (fallbackMatch) {
+    return {
+      tweetId: fallbackMatch[1],
+      canonicalUrl: `https://x.com/i/status/${fallbackMatch[1]}`,
+    }
+  }
+  return { tweetId: '', canonicalUrl: rawUrl || '' }
+}
+
+const { tweetId, canonicalUrl } = extractTweetInfo(id, url)
+
+let tweet: FxTweet | null = null
+let oembedHtml: string | null = null
+
+if (tweetId) {
+  try {
+    const res = await fetch(`https://api.fxtwitter.com/status/${tweetId}`, {
+      headers: { 'User-Agent': 'vatsal.ca-blog-embed/1.0' },
+      signal: AbortSignal.timeout(6000),
+    })
+    if (res.ok) {
+      const data = await res.json()
+      if (data?.code === 200 && data?.tweet) {
+        tweet = data.tweet as FxTweet
+      }
+    }
+  } catch {
+    tweet = null
+  }
+
+  if (!tweet) {
+    try {
+      const oembedRes = await fetch(
+        `https://publish.twitter.com/oembed?url=${encodeURIComponent(canonicalUrl)}&omit_script=true&dnt=true&theme=dark`,
+        { signal: AbortSignal.timeout(5000) },
+      )
+      if (oembedRes.ok) {
+        const oembedData = await oembedRes.json()
+        if (oembedData?.html) {
+          oembedHtml = oembedData.html
+        }
+      }
+    } catch {
+      oembedHtml = null
+    }
+  }
+}
+
+function formatTweetDate(ts?: number, raw?: string): string {
+  const date = ts ? new Date(ts * 1000) : raw ? new Date(raw) : null
+  if (!date || Number.isNaN(date.getTime())) return ''
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(date)
+}
+
+function optimizeTwitterImage(imgUrl: string): string {
+  return imgUrl.replace(/name=orig/i, 'name=large')
+}
+
+const photos = tweet?.media?.photos ?? []
+const videos = tweet?.media?.videos ?? []
+const formattedDate = tweet
+  ? formatTweetDate(tweet.created_timestamp, tweet.created_at)
+  : ''
+const postHref = tweet?.url || canonicalUrl
 ---
 
-<div class="not-prose tweet-embed light:theme-light dark:theme-dark mx-auto flex w-full justify-center">
-  <Tweet id={id} {...props} client:only="react" />
-</div>
+{
+  tweet ? (
+    <div class="not-prose my-6 mx-auto w-full max-w-[550px]">
+      <article class="overflow-hidden rounded-xl border border-neutral-200 bg-white text-neutral-900 shadow-sm transition-colors hover:border-neutral-300 dark:border-white/12 dark:bg-[#141414] dark:text-neutral-100 dark:hover:border-white/20">
+        {/* Header */}
+        <div class="flex items-start justify-between gap-3 px-4 pt-4 pb-3">
+          <a
+            href={tweet.author.url || `https://x.com/${tweet.author.screen_name}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="flex min-w-0 items-center gap-3 no-underline group"
+          >
+            {tweet.author.avatar_url ? (
+              <img
+                src={tweet.author.avatar_url}
+                alt={tweet.author.name}
+                width="42"
+                height="42"
+                loading="lazy"
+                class="size-10.5 shrink-0 rounded-full border border-neutral-200 object-cover dark:border-white/10"
+              />
+            ) : (
+              <div class="flex size-10.5 shrink-0 items-center justify-center rounded-full bg-neutral-200 text-sm font-semibold text-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
+                {tweet.author.name?.[0] || 'X'}
+              </div>
+            )}
+            <div class="min-w-0 leading-tight">
+              <div class="flex items-center gap-1.5 truncate text-[15px] font-semibold text-neutral-900 group-hover:underline dark:text-neutral-100">
+                <span class="truncate">{tweet.author.name}</span>
+                {tweet.author.verification?.verified && (
+                  <svg
+                    viewBox="0 0 22 22"
+                    aria-label="Verified account"
+                    class="size-4 shrink-0 fill-[#1d9bf0]"
+                  >
+                    <path d="M20.396 11c-.018-.646-.215-1.275-.57-1.816-.354-.54-.852-.972-1.438-1.246.223-.607.27-1.264.14-1.897-.131-.634-.437-1.218-.882-1.687-.47-.445-1.053-.75-1.687-.882-.633-.13-1.29-.083-1.897.14-.273-.587-.704-1.086-1.245-1.44S11.647 1.62 11 1.604c-.646.017-1.273.213-1.813.568s-.969.854-1.24 1.44c-.608-.223-1.267-.272-1.902-.14-.635.13-1.22.436-1.69.882-.445.47-.749 1.055-.878 1.688-.13.633-.08 1.29.144 1.896-.587.274-1.087.705-1.443 1.245-.356.54-.555 1.17-.574 1.817.02.647.218 1.276.574 1.817.356.54.856.972 1.443 1.245-.224.606-.274 1.263-.144 1.896.13.634.433 1.218.877 1.688.47.443 1.054.747 1.687.878.633.132 1.29.084 1.897-.136.274.586.705 1.084 1.246 1.439.54.354 1.17.551 1.816.569.647-.016 1.276-.213 1.817-.567s.972-.854 1.245-1.44c.604.239 1.266.296 1.903.164.636-.132 1.22-.447 1.68-.907.46-.46.776-1.044.908-1.681s.075-1.299-.165-1.903c.586-.274 1.084-.705 1.439-1.246.354-.54.551-1.17.569-1.816zM9.662 14.85l-3.429-3.428 1.293-1.302 2.072 2.072 4.4-4.794 1.347 1.246z" />
+                  </svg>
+                )}
+              </div>
+              <div class="truncate font-mono text-xs text-neutral-500 dark:text-neutral-400">
+                @{tweet.author.screen_name}
+              </div>
+            </div>
+          </a>
 
-<style is:global>
-  /* 
-    react-tweet uses its own CSS variables. 
-    We ensure it respects the site's color scheme (dark/light)
-    by forcing the `.theme-dark` and `.theme-light` classes 
-    provided by react-tweet based on the generic dark mode selector.
-  */
-  
-  html.dark .tweet-embed {
-    color-scheme: dark;
-  }
-  
-  html:not(.dark) .tweet-embed {
-    color-scheme: light;
-  }
-</style>
+          <a
+            href={postHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="View post on X"
+            class="shrink-0 rounded-md p-1.5 text-neutral-700 transition-colors hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-300 dark:hover:bg-white/10 dark:hover:text-white"
+          >
+            <svg viewBox="0 0 24 24" class="size-4.5 fill-current" aria-hidden="true">
+              <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
+            </svg>
+          </a>
+        </div>
+
+        {/* Post Text */}
+        {tweet.text && (
+          <div class="px-4 pb-3 text-[15px] leading-relaxed whitespace-pre-line text-neutral-800 dark:text-neutral-200">
+            {tweet.text}
+          </div>
+        )}
+
+        {/* Photos Grid */}
+        {photos.length > 0 && (
+          <div class="px-4 pb-3">
+            {photos.length === 1 && (
+              <a
+                href={postHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="block overflow-hidden rounded-lg border border-neutral-200 dark:border-white/10"
+              >
+                <img
+                  src={optimizeTwitterImage(photos[0].url)}
+                  alt={photos[0].altText || `Photo by @${tweet.author.screen_name}`}
+                  loading="lazy"
+                  class="max-h-[420px] w-full object-cover"
+                />
+              </a>
+            )}
+            {photos.length === 2 && (
+              <div class="grid grid-cols-2 gap-1 overflow-hidden rounded-lg border border-neutral-200 dark:border-white/10">
+                {photos.map((photo, idx) => (
+                  <a
+                    href={postHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="block aspect-[4/3] overflow-hidden"
+                  >
+                    <img
+                      src={optimizeTwitterImage(photo.url)}
+                      alt={photo.altText || `Photo ${idx + 1} by @${tweet.author.screen_name}`}
+                      loading="lazy"
+                      class="h-full w-full object-cover"
+                    />
+                  </a>
+                ))}
+              </div>
+            )}
+            {photos.length === 3 && (
+              <div class="grid h-[290px] grid-cols-2 grid-rows-2 gap-1 overflow-hidden rounded-lg border border-neutral-200 dark:border-white/10">
+                <a
+                  href={postHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="row-span-2 block h-full overflow-hidden"
+                >
+                  <img
+                    src={optimizeTwitterImage(photos[0].url)}
+                    alt={photos[0].altText || `Photo 1 by @${tweet.author.screen_name}`}
+                    loading="lazy"
+                    class="h-full w-full object-cover"
+                  />
+                </a>
+                <a
+                  href={postHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="block h-full overflow-hidden"
+                >
+                  <img
+                    src={optimizeTwitterImage(photos[1].url)}
+                    alt={photos[1].altText || `Photo 2 by @${tweet.author.screen_name}`}
+                    loading="lazy"
+                    class="h-full w-full object-cover"
+                  />
+                </a>
+                <a
+                  href={postHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="block h-full overflow-hidden"
+                >
+                  <img
+                    src={optimizeTwitterImage(photos[2].url)}
+                    alt={photos[2].altText || `Photo 3 by @${tweet.author.screen_name}`}
+                    loading="lazy"
+                    class="h-full w-full object-cover"
+                  />
+                </a>
+              </div>
+            )}
+            {photos.length >= 4 && (
+              <div class="grid grid-cols-2 gap-1 overflow-hidden rounded-lg border border-neutral-200 dark:border-white/10">
+                {photos.slice(0, 4).map((photo, idx) => (
+                  <a
+                    href={postHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="block aspect-[16/10] overflow-hidden"
+                  >
+                    <img
+                      src={optimizeTwitterImage(photo.url)}
+                      alt={photo.altText || `Photo ${idx + 1} by @${tweet.author.screen_name}`}
+                      loading="lazy"
+                      class="h-full w-full object-cover"
+                    />
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Videos */}
+        {videos.length > 0 && (
+          <div class="px-4 pb-3">
+            <div class="overflow-hidden rounded-lg border border-neutral-200 dark:border-white/10">
+              <video
+                src={videos[0].url}
+                poster={videos[0].thumbnail_url}
+                controls
+                playsinline
+                preload="metadata"
+                class="max-h-[420px] w-full bg-black"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Quoted Post */}
+        {tweet.quote && (
+          <div class="px-4 pb-3">
+            <a
+              href={tweet.quote.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="block rounded-lg border border-neutral-200 bg-neutral-50 p-3 no-underline transition-colors hover:border-neutral-300 dark:border-white/10 dark:bg-white/[0.03] dark:hover:border-white/20"
+            >
+              <div class="mb-1 flex items-center gap-1.5 text-xs">
+                <span class="font-semibold text-neutral-900 dark:text-neutral-100">
+                  {tweet.quote.author.name}
+                </span>
+                <span class="font-mono text-neutral-500 dark:text-neutral-400">
+                  @{tweet.quote.author.screen_name}
+                </span>
+              </div>
+              <p class="line-clamp-3 text-sm text-neutral-700 dark:text-neutral-300">
+                {tweet.quote.text}
+              </p>
+            </a>
+          </div>
+        )}
+
+        {/* Footer */}
+        <div class="flex items-center justify-between border-t border-neutral-200/80 px-4 py-2.5 font-mono text-xs text-neutral-500 dark:border-white/10 dark:text-neutral-400">
+          <div class="flex items-center gap-3">
+            {formattedDate && <span>{formattedDate}</span>}
+            {showMetrics && typeof tweet.likes === 'number' && tweet.likes > 0 && (
+              <span>{tweet.likes} likes</span>
+            )}
+            {showMetrics && typeof tweet.views === 'number' && tweet.views > 0 && (
+              <span>{tweet.views} views</span>
+            )}
+          </div>
+          <a
+            href={postHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="font-medium text-neutral-700 no-underline transition-colors hover:text-neutral-950 dark:text-neutral-300 dark:hover:text-white"
+          >
+            View on X ↗
+          </a>
+        </div>
+      </article>
+    </div>
+  ) : oembedHtml ? (
+    <div class="not-prose tweet-embed my-6 mx-auto flex w-full justify-center">
+      <div set:html={oembedHtml} />
+      <script is:inline async src="https://platform.twitter.com/widgets.js" charset="utf-8" />
+    </div>
+  ) : postHref ? (
+    <div class="not-prose my-6 mx-auto w-full max-w-[550px]">
+      <a
+        href={postHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="flex items-center justify-between rounded-xl border border-neutral-200 bg-white px-4 py-3 font-mono text-xs text-neutral-800 no-underline transition-colors hover:border-neutral-400 dark:border-white/12 dark:bg-[#141414] dark:text-neutral-200 dark:hover:border-white/25"
+      >
+        <span>View embedded post on X</span>
+        <span>↗</span>
+      </a>
+    </div>
+  ) : null
+}

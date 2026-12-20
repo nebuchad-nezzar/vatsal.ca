@@ -1,98 +1,335 @@
 ---
-title: 'Global Markets: September 19th, 2025'
-description: 'Market commentary .'
+title: 'Backtests'
+description: 'How Sharpe ratios die before the first fill.'
 date: 2025-10-19
-tags: ['Markets']
-image: 'assets/banner.png'
+tags: ['Quant', 'Backtesting', 'Statistics', 'Microstructure', 'Nasdaq', 'Risk', 'SNDK']
+image: 'assets/banner.jpg'
 authors: ['enscribe']
 ---
 
-import { Code } from 'astro-expressive-code/components'
-import Challenge from '@/components/mdx/Challenge.astro'
-import StaticTweet from '@/components/mdx/StaticTweet.astro'
+import Callout from '@/components/Callout.astro'
 
+Most backtests are not simulations of trading strategies—they are **empirical estimates of selection bias**. Across quantitative finance, the divergence between a published Sharpe ratio of `2.5` and live desk P&L is rarely bad luck. It is the compounding product of four deterministic mechanisms: engine-level fill illusions, information leakage, multiple-testing inflation, and unmodeled regime shifts.
+
+This post documents an end-to-end empirical audit I ran across **Nasdaq-100 (`QQQ`)**, **AI semiconductors and memory (`NVDA`, `AMD`, `SMH`, `MU`, `WDC`)**, **US Treasuries (`TLT`, `BIL`)**, and **SanDisk (`SNDK`, Jan–Nov 2026)**—combining `2018–2026` daily OHLCV panels with 60-day 5-minute `QQQ` bars and 2026 hourly `SNDK` bars. Every claim is reported directly from realized simulation output, including the results that **fail**.
+
+<Callout variant="tip">
+**How This Monograph Is Structured:** Sections 1–5 establish the statistical and execution machinery (engines, the three fatal biases, validation via 12,870-split CSCV PBO and Deflated Sharpe Ratio, friction decay, and expectancy metrics). Section 6 runs a uniform teardown across five classic strategy archetypes. Section 7 builds Monte Carlo robustness, regime filtering, and multi-strategy portfolio construction. Section 8 runs the **entire pipeline end-to-end on SanDisk (`SNDK`, Jan–Nov 2026)**—a single stock that rose from **\$34.41 to \$291.88 (+748%)** in six months and fell **-69%** to **\$89.83** in the next five.
+</Callout>
 
 ---
-## September 19th, 2025
 
+## Foundations: Same Strategy, Two Engines
 
-Global financial markets presented a complex tapestry of trends, driven by central bank policies, geopolitical
-developments, and sector-specific dynamics. From Asia to North America, equity markets reflected a blend of cautious optimism and
-selective pressures, while bond markets adjusted to shifting yield expectations. This essay explores the key developments across major
-regions and asset classes, offering insights into the forces shaping investor sentiment and market trajectories.
+A backtest is a counterfactual replay of historical order flow. Two engines executing the exact same economic rule produce materially different equity curves depending on how they model state, time, and fills:
 
-## Asian Markets: Diverging Paths Amid Policy Shifts
+* **Vectorized Engines:** Evaluate `signal = (SMA20 > SMA50)`, apply `.shift(1)`, and multiply directly by close-to-close returns in a single array pass. Vectorized engines are essential for **high-throughput screening** across thousands of symbols, but they implicitly assume frictionless execution at the exact closing auction price that generated the signal.
+* **Event-Driven Engines:** Step chronologically through the tape (`Market → Signal → Order → Fill`). A signal observed at close $t-1$ cannot execute until the **next session open $t$**, decomposing each transition day into an overnight gap leg (earned on prior position $p_{t-1}$) and an intraday leg (earned on new position $p_t$), minus explicit transaction cost $c$:
 
-In Asia, equity markets displayed a mixed performance, with Japan’s Nikkei index anchoring regional losses. The Bank of Japan (BoJ)
-opted to hold interest rates steady but adopted a hawkish stance, signaling a cautious approach to monetary policy. This decision,
-coupled with the BoJ’s announcement to begin unwinding its substantial exchange-traded fund (ETF) holdings, weighed heavily on investor
-confidence, dragging the Nikkei lower. The move to offload ETFs, accumulated over years of aggressive monetary stimulus, marked a
-significant shift in Japan’s financial landscape, raising concerns about potential market disruptions.
+<div class="my-5 text-center text-base overflow-x-auto">
 
-In contrast, Chinese equities experienced only marginal declines, supported by signals of potential monetary easing from the People’s
-Bank of China (PBoC). Reports from the China Securities Journal highlighted “significant room” for policy accommodation, spurred by the
-U.S. Federal Reserve’s recent rate cut. This prospect of looser monetary conditions offered a counterbalance to broader market
-uncertainties, though it was not enough to fully offset the cautious mood in the region.
+$$r_t^{\text{ev}} = p_{t-1} r_t^{\text{gap}} + p_t r_t^{\text{intra}} + p_{t-1} p_t r_t^{\text{gap}} r_t^{\text{intra}} - c \, |p_t - p_{t-1}|$$
 
+</div>
 
-## European Markets: A Quiet Resilience
+Running the identical **20/50-day SMA crossover on `QQQ` (`2018-04` to `2026-12`, 41 regime switches)** isolates the implementation gap:
 
-Across the Atlantic, European stock markets exhibited a lackluster yet stable performance, with major indices showing minimal net
-movement. Trading activity was subdued, reflecting a lack of major catalysts to drive decisive trends. However, pockets of positive
-data provided some encouragement. In the United Kingdom, retail sales figures exceeded expectations, signaling robust consumer activity
-despite broader economic uncertainties. Similarly, an unexpected uptick in French business confidence hinted at underlying resilience
-in the Eurozone’s second-largest economy. These bright spots, though modest, underscored the region’s ability to navigate a complex
-global environment with measured stability.
+![Same Strategy, Two Engines: 20/50 SMA on QQQ](assets/bt01_engine_vectorized_vs_event.png)
 
-## North American Markets: Record Highs and Optimistic Signals
+| Engine / Benchmark (`QQQ`, 2018–2026) | CAGR | Ann. Vol | Sharpe | Sortino | MaxDD | Calmar | Longest Underwater | Exposure |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Vectorized (close-to-close, 0 bps)** | +11.08% | 16.20% | 0.73 | 1.01 | -26.52% | 0.42 | 574 days | 67.7% |
+| **Event-Driven (next-open, 5 bps/side)** | **+9.27%** | 16.27% | **0.63** | 0.86 | **-29.96%** | 0.31 | **597 days** | 67.7% |
+| **`QQQ` Buy & Hold** | +18.73% | 24.13% | 0.83 | 1.18 | -35.12% | 0.53 | 493 days | 100.0% |
 
-In North America, equity markets continued their upward climb, with major indices—the Dow Jones Industrial Average, S&P 500, and
-Nasdaq—reaching new record closing highs. This rally extended the momentum from the previous session, driven by a confluence of
-favorable factors. Chief among them was optimism surrounding the Federal Reserve’s monetary policy trajectory. On Wednesday, the Fed
-implemented a quarter-point rate cut and signaled two additional cuts by year-end, bolstering expectations of a supportive environment
-for economic growth. This policy shift has been particularly significant given September’s historical reputation as a challenging month
-for equities, yet the major averages defied seasonal trends with steady gains.
+Even on the most liquid growth ETF in the world—with only **41 trades in 8.7 years** (~4.7 switches/year)—moving from vectorized close-to-close to realistic next-open execution shaved **1.81%/yr** off CAGR and **0.10** off Sharpe. Because only ~5 bps/side is explicit commission, roughly **1.7%/yr** of the drag comes purely from **overnight gap slippage** on transition days (buying after an up-gap, selling after a down-gap).
 
-Geopolitical developments also played a pivotal role in sustaining market enthusiasm. President Donald Trump’s remarks about a “highly
-productive” conversation with Chinese President Xi Jinping injected optimism into the markets. The discussion reportedly made progress
-on critical issues, including trade relations, efforts to curb fentanyl trafficking, negotiations to resolve the Russia-Ukraine
-conflict, and a potential agreement regarding TikTok’s U.S. operations. These developments suggested a thawing of tensions between the
-world’s two largest economies, further supporting risk-on sentiment. However, trading volumes remained relatively light, as the absence
-of major U.S. economic data releases prompted some investors to stay on the sidelines.
+---
 
+## The Three Biases That Kill Most Backtests
 
-## Sector Dynamics: Winners and Losers
+### 2A. Look-Ahead Bias (Information Leakage)
+Look-ahead bias occurs whenever a decision at time $t$ touches data released at or after $t$: trading at today's open using today's close, normalizing a feature with full-sample `mean()`/`std()`, or conditioning an intraday bar on after-hours earnings.
 
-Sector performance on September 19 highlighted stark contrasts across industries. Gold stocks emerged as a standout, with the NYSE Arca
-Gold Bugs Index surging 4.3% amid rising precious metal prices. This rally reflected gold’s enduring appeal as a safe-haven asset in
-times of uncertainty. Software stocks also performed strongly, with the Dow Jones U.S. Software Index advancing 1.8%, underscoring the
-resilience of technology-driven growth sectors.
+Testing a trivial rule—go long when `close > SMA(5)`—comparing a **leaked** engine (deciding at today's close to enter at today's open) against a **fixed** engine (`shift(1)`, next-open fill, 5 bps/side) across the AI complex exposes how violently one missing shift fabricates alpha:
 
-Conversely, energy stocks faced significant headwinds, driven by an extended decline in crude oil prices. The Philadelphia Oil Service
-Index slumped 2.1%, while the NYSE Arca Oil Index fell 1.5%, reflecting broader challenges in the energy sector. Housing stocks also
-experienced notable weakness, with the Philadelphia Housing Sector Index declining 1.2%. These divergent trends underscored the uneven
-impact of macroeconomic and commodity-driven factors on specific industries.
+![Look-Ahead Bias: How One Line of Code Manufactures a Sharpe Ratio](assets/bt02_lookahead_bias.png)
 
-## Bond Market: Yields on the Rise
+| Ticker | Window | Leaked Sharpe | Fixed Sharpe | Leaked CAGR | Fixed CAGR |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`QQQ`** | 2018–2026 | **5.78** | **0.07** | +95.6% | **-0.1%** |
+| **`NVDA`** | 2018–2026 | **5.39** | **0.46** | +296.6% | +10.1% |
+| **`SMH`** | 2018–2026 | **5.38** | **0.14** | +152.9% | +0.4% |
+| **`SNDK`** | 2025–2026 | **5.79** | **2.48** | +2,569.3% | +383.5% |
 
-In the bond market, U.S. treasuries continued their downward trajectory, extending losses from the prior two sessions. As bond prices
-fell, the yield on the benchmark ten-year note rose by 3.5 basis points to a two-week high of 4.139%. This uptick in yields reflected
-investor recalibrations of interest rate expectations and broader market dynamics, with treasuries serving as a barometer for shifting
-sentiment.
+Every single ticker reports a phantom Sharpe between **5.38 and 5.79** with look-ahead leakage—regardless of whether the true underlying edge is zero (`QQQ` `0.07`) or a once-in-a-decade momentum regime (`SNDK` `2.48`). In production, any backtest reporting Sharpe > 3.0 on daily liquid equities should be treated as a **bug report** until a strict unit test verifies causality (`signal[t]` invariant to perturbing `price[t+1:]`).
 
-## Looking Ahead: Key Catalysts on the Horizon
+### 2B. Survivorship Bias
+Backtesting "buy S&P 500 or Nasdaq-100 leaders" using *today's* constituent list silently deletes bankruptcies, performance delistings, and fallen angels (Enron, WorldCom, Lehman, SVB). Following **Shumway (1997)**, I ran **200 Monte Carlo equity universes** (`N = 1,000` stocks each, 25 years, 7.5% market drift, 17% market vol, idiosyncratic vol 25–60%, performance delisting below 10% of initial wealth with a `-55%` delisting return, plus a 3%/yr M&A exit with `+30%` premium):
 
-As markets move forward, investors are poised to focus on a series of high-impact events in the coming week. Key U.S. economic
-indicators, including consumer price inflation, new and existing home sales, and durable goods orders, are expected to provide critical
-insights into the health of the economy. Additionally, speeches by Federal Reserve Chair Jerome Powell and other Fed officials will be
-closely scrutinized for clues about the central bank’s future policy direction. These developments are likely to shape market
-expectations and influence asset prices in the near term.
+![Survivorship Bias: 200 Simulated Equity Universes](assets/bt03_survivorship_monte_carlo.png)
 
-## Key Takeaway
+* Only **27.4%** of initial stocks survive the full 25-year horizon.
+* Evaluating an equal-weight portfolio strictly on **survivors** inflates annualized CAGR by **+4.57%/yr** on average (5th–95th percentile: **+2.64% to +7.14%/yr**)—closely matching the classic **Elton, Gruber & Blake (1996)** and empirical literature range of 2–4%/yr.
+* **Fix:** Only test cross-sectional equity strategies on **point-in-time (PIT) constituent tables** merged with CRSP/exchange **delisting returns**.
 
-The global financial markets on September 19, 2025, reflected a dynamic interplay of monetary policy, geopolitical progress, and
-sector-specific trends. While Asian markets grappled with Japan’s policy shifts and Chinese easing signals, European markets maintained
-a steady footing, and North American equities soared to new heights. Sector performance highlighted the resilience of gold and software
-stocks, contrasted by challenges in energy and housing. As bond yields climbed and investors awaited key data releases, the stage was
-set for a pivotal week ahead. In this ever-evolving landscape, markets continue to navigate a delicate balance of opportunity and
-uncertainty, driven by the forces of policy, geopolitics, and economic fundamentals.
+### 2C. Overfitting & Curve-Fitting (The 512-Variant RSI Grid)
+Sweeping a **512-configuration RSI grid** on `QQQ` (`period ∈ {2,3,4,5,7,10,14,21}`, `buy ∈ {10..45}`, `sell ∈ {50..85}`), trained in-sample (`2018–2021`) and evaluated out-of-sample (`2022–2026`), reveals a nuanced statistical lesson:
+
+![Curve-Fitting in Practice: 512 RSI Mean-Reversion Variants on QQQ](assets/bt04_rsi_overfitting_grid.png)
+
+* The textbook **RSI(14, 30/70)** dropped from IS Sharpe **0.76** to OOS Sharpe **0.38** (a **50% decay**).
+* The in-sample winner **RSI(2, 25/50)** dropped from IS Sharpe **1.38** to OOS Sharpe **1.01** (still a **-0.36 Sharpe haircut**, though it stayed in the **95.7th percentile** OOS—reflecting a genuinely persistent ultra-short-term Nasdaq dip-buying effect, with cross-grid Spearman rank correlation $\rho = \mathbf{0.42}$).
+* **Critical caveat:** Selection bias *still* inflated the winner's apparent Sharpe by ~27%, and as Section 3 shows next, attempting to dynamically **walk-forward** that exact 512-variant grid collapses performance entirely.
+
+---
+
+## Statistical Validation: Walk-Forward, Purged K-Fold, DSR & PBO
+
+### 3A. Walk-Forward Optimization & Purged K-Fold CV
+A single train/test split (`2018–2021` vs. `2022–2026`) gets contaminated the moment you iterate on OOS results. Walk-forward optimization re-selects the best parameter on a trailing **6-month (126-day)** window and trades it frozen for the next **3 months (63 days)** across **31 rolling windows** (`2019–2026`):
+
+![Validation Architecture: Walk-Forward Re-Optimization & Purged K-Fold CV](assets/bt05_walk_forward_purged_kfold.png)
+
+| Validation Scheme (`QQQ`, 2019–2026) | CAGR | Sharpe | MaxDD | Distinct Picks (of 31 windows) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Walk-Forward RSI-512** | **+6.65%** | **0.46** | -22.4% | **24 / 31** (severe instability) |
+| **Walk-Forward SMA-60** | +10.07% | 0.64 | -29.5% | **15 / 31** |
+| **Static IS-Best RSI (`2-25-50`)** | +19.73% | 1.24 | -15.0% | 1 (fixed) |
+| **`QQQ` Buy & Hold** | +20.46% | 0.88 | -35.1% | — |
+
+Re-optimizing RSI-512 every quarter churned through **24 different parameter sets in 31 windows**—chasing trailing 6-month noise and cutting Sharpe to **0.46** (nearly half of Buy & Hold). When a model's optimal parameters jump wildly across adjacent windows, **the variance of the estimator dominates the signal**. For supervised ML pipelines with overlapping forward-return labels, standard K-Fold leaks future targets across fold boundaries; **Purged K-Fold CV with an embargo buffer** (*López de Prado, 2018*, right panel) drops overlapping training observations and enforces a cooldown gap immediately after each test block.
+
+### 3B. The False Strategy Theorem, Deflated Sharpe Ratio & CSCV PBO
+To separate genuine edge from selection bias across $N$ trials, **Bailey & López de Prado (2014, 2017)** establish two formal benchmarks:
+
+1. **False Strategy Theorem:** Even when $N$ independent strategies have **zero true Sharpe**, the expected maximum observed Sharpe scales with $\sqrt{\ln N}$:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\widehat{\text{SR}}_0 \approx \sqrt{V[\widehat{\text{SR}}]} \left[(1 - \gamma_{\text{EM}})\,\Phi^{-1}\!\left(1 - \frac{1}{N}\right) + \gamma_{\text{EM}}\,\Phi^{-1}\!\left(1 - \frac{1}{N e}\right)\right]$$
+
+</div>
+
+2. **Deflated Sharpe Ratio (DSR):** Converts the excess Sharpe above $\widehat{\text{SR}}_0$ into a probability, correcting for sample length $T$, skewness $\hat{\gamma}_3$, and kurtosis $\hat{\gamma}_4$:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\text{DSR} = \Phi\!\left(\frac{(\widehat{\text{SR}} - \widehat{\text{SR}}_0)\sqrt{T - 1}}{\sqrt{1 - \hat{\gamma}_3 \widehat{\text{SR}} + \frac{\hat{\gamma}_4 - 1}{4}\widehat{\text{SR}}^2}}\right)$$
+
+</div>
+
+3. **Probability of Backtest Overfitting (PBO via CSCV):** Partition the return matrix into $S = 16$ chronological blocks and evaluate all $\binom{16}{8} = \mathbf{12{,}870}$ combinatorial train/test splits. In each split, pick the IS-optimal strategy and record its OOS relative rank $\bar{\omega}$. The logit $\lambda = \ln(\bar{\omega} / (1 - \bar{\omega}))$ gives $\text{PBO} = P(\lambda \le 0)$:
+   * **PBO < 30%:** Statistically defensible (still subject to regime shifts).
+   * **30% ≤ PBO ≤ 50%:** Fragile—shrink parameter degrees of freedom.
+   * **PBO > 50%:** Reject—IS winners are expected to rank *below median* OOS.
+
+![Probability of Backtest Overfitting: False Strategies & CSCV](assets/bt06_pbo_cscv_false_strategy.png)
+
+* **1,000 Zero-Edge Random Strategies (`QQQ`, 2020–2026):** Pure $\pm 1$ coin flips achieved a maximum Sharpe of **1.29**—virtually identical to the theoretical False Strategy Theorem prediction of **1.32**—and **121 of 1,000** zero-edge strategies beat Sharpe `0.50` purely by luck.
+* **Real CSCV on `QQQ` (12,870 splits):**
+  * **SMA-60 trend grid:** `PBO = 49.2%` (borderline reject; median IS Sharpe `1.17` → median OOS `0.75`).
+  * **RSI-512 grid:** `PBO = 19.0%` (median IS `1.33` → median OOS `0.71` — **DSR = 0.78** against a multiple-testing hurdle of $\text{SR}_0 = 1.01$, short of the 0.95 institutional confidence bar!).
+  * **Takeaway:** A low PBO (`19%`) does **not** guarantee zero haircut—even the winning RSI cluster lost **47%** of its Sharpe out-of-sample, and DSR correctly warns that at `0.78` it does not clear 95% statistical significance after penalizing for 512 trials.
+
+---
+
+## Execution Realism: Where Paper Profits Die
+
+### 4A. Turnover × Almgren–Chriss Square-Root Market Impact
+Explicit commissions are tiny compared to **implicit execution costs** (bid-ask spread + temporary/permanent price impact). Under the **Almgren–Chriss (2001)** square-root law, expected impact for an order of size $Q$ scales with daily volatility $\sigma$ and the square root of participation rate:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\Delta P_{\text{impact}} \approx Y \cdot \sigma_{\text{daily}} \cdot \sqrt{\frac{Q}{\text{ADV}}}, \qquad Y \approx 0.7$$
+
+</div>
+
+Testing a high-turnover **3-day short-term reversal** on `NVDA + SMH` (`2022–2026`, annualized turnover **131.5×/yr**) shows how ruthlessly friction destroys gross edge:
+
+![Where Paper Alpha Dies: Commission, Slippage & Square-Root Market Impact](assets/bt07_execution_cost_impact.png)
+
+| Friction Tier (`NVDA + SMH` 3D Reversal) | CAGR | Sharpe | MaxDD |
+| :--- | :---: | :---: | :---: |
+| **Gross (0 bps)** | **+13.98%** | +0.52 | -43.1% |
+| **+5 bps commission** | +6.73% | +0.36 | -52.8% |
+| **+15 bps commission + slippage** | **-6.44%** | +0.04 | -68.3% |
+| **+ sqrt impact @ 20% ADV (~109 bps)** | **-78.13%** | **-3.26** | **-99.95%** |
+
+Notice the exact break-even math: with **131.5×** annual turnover, every **10 bps** of friction erodes **~13.1%/yr** of return. On `SNDK` (where $\sigma_{\text{daily}} \approx 7.4\%$), trading 20% of ADV incurs **~230 bps** of single-side impact—making any high-turnover strategy completely unscalable.
+
+### 4B. The Same-Candle Stop-Loss / Take-Profit Problem
+In OHLC bar backtests, whenever a single candle's `High` breaches Take-Profit *and* its `Low` breaches Stop-Loss, bar data hides the sequence. Naive backtesters assume Take-Profit hits first; production engines enforce **conservative SL-first** or drop to tick data.
+
+![The Same-Candle Problem: Bar Resolution Decides Your Win Rate](assets/bt08_same_candle_ambiguity.png)
+
+With wide `0.75×` / `1.50×` opening-range brackets, **0 of 60** `QQQ` 5-min trades and **0 of 149** `SNDK` 1-hour trades collided inside the same bar—so reporting `0` collisions honestly confirms the bracket width is safe at these resolutions. Tightening stops to `0.25×` ATR on daily bars, however, rapidly pushes ambiguity above 15–30%, turning a losing strategy into a fake winner under optimistic fill logic.
+
+---
+
+## Metrics That Actually Matter: Why Win Rate Lies
+
+Evaluating a system solely on CAGR, Sharpe, or Win Rate conceals fatal payoff asymmetry. The governing identity is **Mathematical Expectancy ($E$)** per trade and **Profit Factor (PF)**:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$E = p \cdot \bar{W} - (1 - p) \cdot \bar{L}, \qquad \text{PF} = \frac{\sum \text{Gross Wins}}{\left|\sum \text{Gross Losses}\right|}, \qquad \text{Breakeven } \frac{\bar{W}}{\bar{L}} = \frac{1 - p}{p}$$
+
+</div>
+
+* **Strategy A:** `65%` win rate, average win \$100, average loss \$300 → $E = 0.65(100) - 0.35(300) =$ **-\$40 per trade** (mathematical ruin despite winning two-thirds of the time).
+* **Strategy B:** `35%` win rate, average win \$500, average loss \$100 → $E = 0.35(500) - 0.65(100) =$ **+\$110 per trade** (convex trend-following profile).
+
+![Metrics That Matter: Expectancy Geometry & Time Underwater](assets/bt09_expectancy_underwater.png)
+
+**Full Institutional Metric Checklist:** Beyond `E` and `PF`, evaluate **Sortino** (downside semi-deviation only), **Calmar** ($\text{CAGR}/|\text{MaxDD}|$), **Tail Ratio** ($95\text{th}/|5\text{th}|$ percentile daily returns — values `> 1.0` indicate positive convexity), **Longest Time Underwater** (notice `QQQ` 20/50 trend stayed underwater **597 trading days**—nearly 2.4 years—despite having a shallower MaxDD than Buy & Hold's 493 days!), and **Exposure Time** (`67.7%`, meaning idle capital earns T-bill yield).
+
+---
+
+## Strategy Teardowns: Five Archetypes Under Uniform Scrutiny
+
+Every teardown follows the same protocol: **Hypothesis → Rule → IS (`2018–2021`) vs. OOS (`2022–2026`) → Costs → Why It Fails.**
+
+### 6A. Trend: Donchian Breakout (55/20) & Dual Momentum
+* **Donchian 55/20 (`QQQ`, 5 bps/side):** Enter long on a close above the 55-day high; exit below the 20-day low. Only **18 trades** in 8.7 years, **52.6% exposure**. IS Sharpe **0.59** → OOS Sharpe **0.85**, full-sample MaxDD **-14.9%** (less than half of `QQQ` B&H's `-35.1%`). *Why it fails:* whipsaws in prolonged flat/choppy ranges; lags sudden V-shaped bottoms.
+* **Dual Momentum (`QQQ / SPY / TLT`, monthly rebalance, `BIL` cash filter):** Rotate into the top 12-month equity winner if it beats `BIL`; else rotate into `TLT`. Only **14 switches**. IS Sharpe **1.23** → OOS Sharpe **0.51**, MaxDD **-31.7%**. *Why it fails:* in 2022, inflation drove **positive stock-bond correlation**, so hiding in `TLT` absorbed a second simultaneous drawdown.
+
+![Trend Teardown: Donchian Breakout & Dual Momentum](assets/bt10_trend_donchian_dual_momentum.png)
+
+### 6B. Mean Reversion: Pairs Trading (`NVDA/AMD` vs. `MU/WDC`)
+Rolling 60-day log-price hedge ratio $\beta_t$, enter short/long spread when $|z_t| > 2.0$, exit at $|z_t| < 0.5$, 10 bps per round-trip leg. Ornstein–Uhlenbeck half-life $t_{1/2} = -\ln(2)/\ln(\phi)$ measures whether the spread actually mean-reverts:
+
+![Mean-Reversion Teardown: AI Semiconductor & Memory Pairs](assets/bt11_pairs_mean_reversion.png)
+
+* **`NVDA / AMD` (2026 $\rho = 0.51$):** Half-life = **295 days** (effectively non-stationary!). IS Sharpe **-0.30** → OOS **-0.07**, CAGR **-5.5%**, MaxDD **-56.2%**. *Why it fails:* **correlation is not cointegration**. `NVDA`'s structural CUDA/AI moat broke the historical equilibrium; shorting the structural winner against a laggard is a slow bleed.
+* **`MU / WDC` (2026 $\rho = 0.76$):** Half-life = **52 days** (genuinely tighter memory-cycle link). IS Sharpe **-0.14** → OOS **+0.71**, OOS CAGR **+12.0%**, MaxDD `-41.4%`.
+
+### 6C. Seasonality: The January Effect on Nasdaq (`QQQ`)
+Calendar anomalies are the classic example of effects that vanish once published or lack statistical power. Across `2018–2026` (`n = 8` Januaries):
+
+![Seasonality Teardown: Is the January Effect Still Tradable on Nasdaq?](assets/bt12_seasonality_january_effect.png)
+
+* January mean return: **+2.43%** vs. all other months **+1.45%**.
+* Welch $t$-statistic: **$t = 0.45$** (nowhere near **Harvey, Liu & Zhu's (2016)** multiple-testing threshold of $t > 3.0$). With only 8 observations, every single month's 95% confidence interval crosses zero. *Why it fails:* tax-loss harvesting is front-run in December, and `n = 8` gives almost zero statistical power.
+
+### 6D. Intraday: 15-Min ORB vs. Liquidity-Sweep Reversal (`QQQ` 5-Min)
+Testing **60 trading days** of live 5-minute `QQQ` bars (SL-first, 4 bps round-trip) with a **10,000-resample bootstrap** on Profit Factor:
+
+![Intraday Teardown: Liquidity-Sweep Reversal vs. ORB](assets/bt13_failed_breakout_bootstrap.png)
+
+* **15-Min ORB (`n = 60`):** Win rate **31.7%**, Profit Factor **0.82**, $t = -0.62$, 95% bootstrap CI **`[0.39, 1.51]`**, $P(\text{PF} > 1) = 26.7\%$.
+* **Failed-Breakout / Liquidity-Sweep Reversal (`n = 31`):** Sweep prior day's high/low, reclaim back inside, target opposite extreme, stop at sweep extreme. Win rate **16.1%**, Profit Factor **0.39**, $t = -1.70$, 95% CI **`[0.02, 1.19]`**, $P(\text{PF} > 1) = 5.0\%$.
+* **Small-$n$ Warning:** Whenever someone posts *"80 trades, 62.5% win rate, 1.48 PF on NQ 5-min"* on social media, remember that at $n = 60$–$80$, a **95% bootstrap confidence interval for Profit Factor is over 1.0 full unit wide** (`[0.39, 1.51]`). You literally cannot distinguish a real edge from noise at $n < 200$ trades. Intraday breakouts also depend heavily on live dealer gamma pinning (see [0DTE Dealer Gamma Regimes](/blog/0dte-dealer-gamma-regimes)).
+
+---
+
+## Advanced Robustness: Regime Filtering, Monte Carlo & Portfolio Construction
+
+### 7A. Regime Filtering (`ADX` vs. Volatility Percentile)
+Testing 8 regime filters on top of `QQQ` 20/50 trend—**strictly selecting the best filter in-sample (`2018–2021`) and freezing it out-of-sample (`2022–2026`)**:
+
+![Regime Filtering: Trend Strategies Live in Trends and Die in Chop](assets/bt14_regime_filter_adx.png)
+
+* **Every single `ADX` filter degraded performance** in-sample (`ADX>15`: `0.49`, `ADX>20`: `0.14`, `ADX>25`: `0.07`, `ADX>30`: `-0.42` vs. unfiltered `0.82`). Why? On equity indices, `ADX` lags and often spikes during *violent sell-offs* rather than calm bull trends.
+* The winning IS filter was **`Vol < 80th percentile`** (trailing 20D realized vol below its rolling 252D 80th percentile): it improved IS Sharpe **0.82 → 1.05** and **held out-of-sample**, lifting OOS Sharpe **0.46 → 0.64**, cutting OOS MaxDD **-26.8% → -19.4%**, and slashing OOS longest underwater duration from **491 to 290 days**.
+
+### 7B. Monte Carlo: Trade-Order Permutations & Bootstrap Cones
+A single equity curve is **one draw** from a path-dependent distribution. Reshuffling the exact 18 trades of `QQQ` Donchian **10,000 times** changes nothing about final wealth—yet maps the true drawdown risk:
+
+![Monte Carlo Robustness: Drawdown Distributions & Forward Equity Cones](assets/bt16_monte_carlo_drawdown_cone.png)
+
+* **Trade-level DD (Donchian):** Historical sequence MaxDD was `-3.0%`; **45.2%** of permutations were worse, with a 95th-percentile stress MaxDD of `-5.0%`.
+* **1-Year Forward Bootstrap Cone (`QQQ` 20/50 event-driven):** Median ending wealth **\$109.6**, 5th percentile **\$83.9**, 95th percentile **\$142.7**, and **$P(\text{1-year loss}) = 28.4\%$**. Even a positive-expectancy strategy loses money nearly **3 out of every 10 years**.
+
+### 7C. Portfolio Construction: Four Mediocre Legs Beat One Great Strategy
+Combining four distinct legs (`2018–2026`, rolling 63D inverse-volatility weighting, lagged 1 day, scaled to 10% target vol) illustrates the fundamental law of active management:
+
+![Portfolio Construction: Why Uncorrelated Streams Beat a Single Great Strategy](assets/bt17_portfolio_diversification.png)
+
+| Sleeve (`2018–2026`) | CAGR | Ann. Vol | Sharpe | Sortino | MaxDD | $\rho$ vs `QQQ` trend |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`QQQ` 20/50 trend** | +9.27% | 16.27% | 0.63 | 0.86 | -30.0% | `1.00` |
+| **`SMH` 40D trend** | +19.47% | 24.39% | 0.85 | 1.26 | -33.9% | `0.60` |
+| **`TLT` 30D trend** | -0.45% | 10.78% | **0.01** | 0.02 | -27.4% | **`-0.13`** |
+| **`MU/WDC` pairs** | +5.29% | 16.68% | 0.39 | 0.59 | -41.4% | **`-0.02`** |
+| **Inverse-Vol Portfolio (unlevered)** | +7.18% | **7.60%** | **0.95** | 1.42 | **-19.0%** | — |
+| **Inverse-Vol @ 10% Target Vol** | +10.07% | 10.77% | **0.95** | **1.44** | -27.9% | — |
+
+Adding `TLT` trend—a strategy with a **Sharpe of 0.01 and negative CAGR (-0.45%)**—and `MU/WDC` pairs (`0.39` Sharpe) lifted the combined portfolio Sharpe to **0.95**, **beating every single constituent leg AND `QQQ` Buy & Hold (`0.83`)**, while cutting unlevered MaxDD to **-19.0%**. Uncorrelated `0.0–0.4` Sharpe streams are worth more to a portfolio than another `0.8` Sharpe correlated beta leg.
+
+---
+
+## End-to-End Case Study: SanDisk (`SNDK`), January–November 2026
+
+To tie every concept together—**survivorship/short history, look-ahead leakage, DSR, execution impact, Kelly sizing, and the Monte Carlo blind spot**—I ran the entire pipeline on **SanDisk (`SNDK`)** following its February 2025 spin-off from Western Digital.
+
+Between **January 2, 2026** and **November 30, 2026**, `SNDK` executed a textbook AI-memory boom and bust:
+* **Jan 2, 2026:** \$34.41 (Jan 5 low: \$34.26)
+* **Jun 25, 2026 Peak:** **\$291.88** (**+748%** in six months!)
+* **Nov 30, 2026:** **\$89.83** (**-69.2%** peak-to-trough collapse!)
+* **Full-period realized volatility:** **117.1%** annualized ($\rho_{\text{MU}} = \mathbf{0.83}$, $\rho_{\text{WDC}} = 0.75$, $\rho_{\text{QQQ}} = \mathbf{0.65}$).
+
+![Case Study — SanDisk (SNDK), January–November 2026](assets/bt18_sndk_regime_overview.png)
+
+### Step 1: Tracing the Alpha Waterfall (Jan–Jun IS → Jul–Nov OOS)
+Splitting strictly at **June 30, 2026**, I swept a 36-variant `(fast, slow)` SMA grid in-sample and selected the winner: **`SMA 3/40`**. Because `SNDK` runs at ~7.4% daily volatility, trading just **5% of ADV** adds **~110.4 bps** of square-root impact on top of 10 bps commission/slippage:
+
+![SNDK Case Study: Tracing a Sharpe Ratio From Backtest to Out-of-Sample](assets/bt19_sndk_alpha_waterfall.png)
+
+| Stage (`SNDK` `SMA 3/40`, 2026) | Annualized Sharpe | MaxDD | Interpretation |
+| :--- | :---: | :---: | :--- |
+| **IS: Leaked (no shift)** | +4.66 | -24.2% | Naive leakage |
+| **IS: Vectorized `shift(1)`** | +4.55 | -24.2% | Barely drops because `SNDK` trended straight up |
+| **IS: Event-driven (next open)** | +4.75 | -24.2% | Still pristine |
+| **IS: + Costs & 5% ADV impact (~120 bps)** | **+4.72** | -24.2% | **DSR = 0.9968** (passes 99% statistical test!) |
+| **OOS: Jul–Nov 2026 (live-like)** | **-2.51** | **-38.9%** | Regime flipped; still beat B&H (`-71.0%` MaxDD) |
+
+<Callout variant="important">
+**The Most Important Statistical Lesson in This Entire Post:** Even with zero look-ahead bias, realistic next-open fills, **120 bps** of execution friction, and a **Deflated Sharpe Ratio of 0.9968** (clearing $\text{SR}_0 = 0.97$ across 36 trials), `SMA 3/40` collapsed from **+4.72 to -2.51** out-of-sample. Why? **DSR tests for selection bias, not non-stationarity.** When your entire training sample is a single monotonic bull regime (`$34 → $292`), *every* trend rule looks statistically significant—even though `SMA 3/40` only stayed **37.7% exposed** OOS and ranked in the **33rd percentile** of its own grid.
+</Callout>
+
+### Step 2: Position Sizing — Kelly vs. Fixed Fractional vs. Volatility Targeting
+Using the in-sample `SMA 3/40` mean and variance, the optimal **Full Kelly** leverage $f^* = \mu / \sigma^2$ was **4.27×** (because in-sample drift was gigantic). Out-of-sample, the *true* Kelly leverage flipped to **-4.94×**. Starting with **\$100 on July 1, 2026**:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$f^* = \frac{\mu - r}{\sigma^2} \quad (\text{Kelly}), \qquad f_t^{\text{VT}} = \min\!\left(\frac{\sigma_{\text{target}}}{\hat{\sigma}_{t-1, 20\text{d}}},\; f_{\max}\right) \quad (\text{Volatility Targeting})$$
+
+</div>
+
+![Position Sizing: Kelly vs. Fixed Fractional vs. Volatility Targeting on SNDK](assets/bt15_sndk_kelly_sizing.png)
+
+| Sizing Rule (Applied OOS Jul–Nov 2026) | Ending Wealth (\$100 start) | OOS Max Drawdown |
+| :--- | :---: | :---: |
+| **Full Kelly (4.3× IS leverage)** | **\$3.07** *(ruin)* | **-94.4%** |
+| **Half-Kelly (2.1× IS leverage)** | **\$24.32** | -68.5% |
+| **Fixed 1.0× (unlevered)** | \$55.22 | -38.9% |
+| **Vol-Target 40% (cap 2×, 20D trailing vol)** | **\$71.75** | **-32.4%** |
+
+Full Kelly maximizes log-growth *only* when $\mu$ is known with zero estimation error. Overestimating $\mu$ pushes you past the peak of the Kelly parabola straight into geometric ruin (`$3.07`). **Volatility targeting** does not rely on estimating expected return $\mu$ at all—it only estimates $\sigma$, which is far more persistent and predictable.
+
+### Step 3: The Monte Carlo Blind Spot
+Finally, I ran a **10,000-path Monte Carlo bootstrap** strictly from the Jan–Jun in-sample returns over the exact 106-day Jul–Nov horizon—both standard **i.i.d.** and **10-day block bootstrap** (to preserve volatility clustering):
+
+![SNDK: What the In-Sample Monte Carlo Promised vs. What July–November Delivered](assets/bt20_sndk_monte_carlo_reality.png)
+
+* **IS Bootstrap Median:** **\$686**
+* **IS Bootstrap 5th Percentile ("worst case"):** **\$227**
+* **Realized OOS Ending Wealth:** **\$55.22** — the **0.01st percentile** (i.i.d.) and **0.0th percentile** (block bootstrap)!
+
+**The Final Synthesis:** A bootstrap can only reshuffle the regimes that exist inside its urn. No amount of Monte Carlo math, DSR rigor, or block-bootstrap sophistication can protect a desk from a **structural regime break** absent from the training window. Only **low exposure in crashes, volatility targeting, strict execution modeling, and uncorrelated multi-strategy portfolios** survive the shift from backtest to live capital.
+
+---
+
+### References, Methodology & Disclosures
+
+* **Core Literature:**
+  * Bailey, D. H., & López de Prado, M. (2014). *"The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest Overfitting, and Non-Normality."* **Journal of Portfolio Management**, 40(5), 94–107.
+  * Bailey, D. H., Borwein, J., López de Prado, M., & Zhu, Q. J. (2017). *"The Probability of Backtest Overfitting."* **Journal of Computational Finance**, 20(4), 39–69.
+  * López de Prado, M. (2018). *Advances in Financial Machine Learning.* Wiley. (Purged K-Fold CV, Embargo, CSCV).
+  * Harvey, C. R., Liu, Y., & Zhu, H. (2016). *"... and the Cross-Section of Expected Returns."* **Review of Financial Studies**, 29(1), 5–68.
+  * Almgren, R., & Chriss, N. (2001). *"Optimal Execution of Portfolio Transactions."* **Journal of Risk**, 3, 5–40.
+  * Shumway, T. (1997). *"The Delisting Bias in CRSP Data."* **Journal of Finance**, 52(1), 327–340.
+  * Kelly, J. L. (1956). *"A New Interpretation of Information Rate."* **Bell System Technical Journal**, 35(4), 917–926.
+* **Empirical Data:** Adjusted daily OHLCV (`2018-01-02` to `2026-12-18` for `QQQ`, `SPY`, `NVDA`, `AMD`, `SMH`, `MU`, `WDC`, `TLT`, `BIL`; `2025-02-13` to `2026-12-18` for `SNDK` post-spin-off), 60-day 5-minute `QQQ` bars (`4,644` rows), and 2026 1-hour `SNDK` bars (`1,686` rows) sourced via Yahoo Finance. Survivorship bias (Section 2B) is modeled via a 200-universe Monte Carlo calibrated to Shumway-style delisting returns.
+* **Disclaimer:** This monograph is for quantitative research and educational purposes only. All backtests are hypothetical simulations and do not constitute investment, trading, or financial advice.

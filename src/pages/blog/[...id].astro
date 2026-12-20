@@ -14,6 +14,7 @@ import { generateDigestEmail } from '@/lib/newsletter-template'
 import PremiumBadge from '@/components/PremiumBadge.astro'
 import PremiumPaywall from '@/components/PremiumPaywall.astro'
 import SidenoteEngine from '@/components/mdx/SidenoteEngine.astro'
+import TweetEmbed from '@/components/mdx/TweetEmbed.astro'
 import { Button } from '@/components/ui/button'
 import Layout from '@/layouts/Layout.astro'
 
@@ -45,13 +46,14 @@ export async function getStaticPaths() {
     props: post,
   }))
 }
-const currentPostId = Astro.params.id as string
+const rawParamId = Astro.params.id as string
 let post = Astro.props
 if (!post || !post.data) {
-  const entry = await getEntry('blog', currentPostId)
+  const entry = await getEntry('blog', rawParamId)
   if (!entry) return Astro.redirect('/404')
   post = entry
 }
+const currentPostId = post.id
 
 const { Content, headings } = await render(post)
 const authors = await parseAuthors(post?.data?.authors ?? [])
@@ -67,7 +69,23 @@ const combinedReadingTime =
   hasChildPosts && !isCurrentSubpost
     ? await getCombinedReadingTime(currentPostId)
     : null
-const tocSections = await getTOCSections(currentPostId)
+const fetchedTocSections = await getTOCSections(currentPostId)
+const tocSections =
+  fetchedTocSections.length > 0
+    ? fetchedTocSections
+    : headings.length > 0
+      ? [
+          {
+            type: 'parent' as const,
+            title: 'Overview',
+            headings: headings.map((h) => ({
+              slug: h.slug,
+              text: h.text,
+              depth: h.depth,
+            })),
+          },
+        ]
+      : []
 const isPremium = post.data.premium === true
 
 const isNewsletter = post.data.isDaily || post.id.startsWith('weekly-')
@@ -280,10 +298,10 @@ if (isNewsletter) {
       )
     }
     {isPremium ? (
-      <div class="col-start-2 relative premium-gate">
+      <div class="col-start-2 relative min-w-0 premium-gate">
         <SidenoteEngine />
         <article class="prose max-w-none relative premium-article">
-          {!isNewsletter && <Content />}
+          {!isNewsletter && <Content components={{ TweetEmbed }} />}
         </article>
 
         {/* 5-layer cascading blur — each layer adds more blur progressively */}
@@ -378,7 +396,7 @@ if (isNewsletter) {
         </style>
       </div>
     ) : (
-      <div class="col-start-2 flex flex-col gap-y-6">
+      <div class="col-start-2 flex min-w-0 flex-col gap-y-6">
         {post.data.markets && post.data.markets.length > 0 && (
           <div class="not-prose my-2">
             <h3 class="text-xs font-bold text-muted-foreground uppercase tracking-widest mb-3">Markets</h3>
@@ -399,10 +417,10 @@ if (isNewsletter) {
             </div>
           </div>
         )}
-        <div class="col-start-2 relative">
+        <div class="col-start-2 relative min-w-0">
           <SidenoteEngine />
-          <article class="prose max-w-none relative [&>hr:first-of-type]:hidden [&>h2:first-of-type]:mt-2">
-            {!isNewsletter && <Content />}
+          <article class="prose min-w-0 max-w-none relative [&>hr:first-of-type]:hidden [&>h2:first-of-type]:mt-2">
+            {!isNewsletter && <Content components={{ TweetEmbed }} />}
           </article>
         </div>
       </div>
@@ -441,38 +459,142 @@ if (isNewsletter) {
     </div>
       </div>
 </section>
-  <Button
-    variant="outline"
-    size="icon"
-    className="group fixed right-8 bottom-8 z-50 hidden"
-    id="scroll-to-top"
-    title="Scroll to top"
-    aria-label="Scroll to top"
+  <div
+    id="reading-controls"
+    class="fixed right-8 bottom-8 z-50 flex items-center gap-2.5"
+    data-total-minutes={parseInt(postReadingTime.match(/\d+/)?.[0] || '5', 10)}
   >
-    <Icon
-      name="lucide:arrow-up"
-      class="mx-auto size-4 transition-all group-hover:-translate-y-0.5"
-    />
-  </Button>
+    <div
+      id="reading-progress-ring"
+      class="relative hidden size-10 items-center justify-center rounded-full border border-border/60 bg-background/85 shadow-sm backdrop-blur-sm transition-opacity duration-200"
+      title={`${postReadingTime} remaining`}
+      aria-label="Reading progress"
+    >
+      <svg class="-rotate-90 size-10" viewBox="0 0 40 40" aria-hidden="true">
+        <circle
+          cx="20"
+          cy="20"
+          r="16.5"
+          fill="none"
+          stroke="currentColor"
+          class="text-border/50"
+          stroke-width="2.25"
+        />
+        <circle
+          id="reading-progress-circle"
+          cx="20"
+          cy="20"
+          r="16.5"
+          fill="none"
+          stroke="currentColor"
+          class="text-primary transition-[stroke-dashoffset] duration-150 ease-out"
+          stroke-width="2.25"
+          stroke-linecap="round"
+          stroke-dasharray="103.67"
+          stroke-dashoffset="103.67"
+        />
+      </svg>
+      <span
+        id="reading-progress-label"
+        class="pointer-events-none absolute font-mono text-[10px] font-semibold tracking-tight text-foreground tabular-nums"
+      >
+        {parseInt(postReadingTime.match(/\d+/)?.[0] || '5', 10)}m
+      </span>
+    </div>
+    <Button
+      variant="outline"
+      size="icon"
+      className="group hidden"
+      id="scroll-to-top"
+      title="Scroll to top"
+      aria-label="Scroll to top"
+    >
+      <Icon
+        name="lucide:arrow-up"
+        class="mx-auto size-4 transition-all group-hover:-translate-y-0.5"
+      />
+    </Button>
+  </div>
   <script>
     document.addEventListener('astro:page-load', () => {
       const scrollToTopButton = document.getElementById('scroll-to-top')
+      const progressRing = document.getElementById('reading-progress-ring')
+      const progressCircle = document.getElementById('reading-progress-circle')
+      const progressLabel = document.getElementById('reading-progress-label')
+      const controls = document.getElementById('reading-controls')
+      const article = document.querySelector('article.prose')
       const footer = document.querySelector('footer')
-      if (scrollToTopButton && footer) {
+
+      const totalMinutes = Math.max(
+        1,
+        parseInt(controls?.getAttribute('data-total-minutes') || '5', 10),
+      )
+      const circumference = 2 * Math.PI * 16.5
+
+      const updateReadingProgress = () => {
+        const footerVisible = footer
+          ? footer.getBoundingClientRect().top <= window.innerHeight
+          : false
+
+        if (scrollToTopButton) {
+          scrollToTopButton.classList.toggle(
+            'hidden',
+            window.scrollY <= 300 || footerVisible,
+          )
+        }
+
+        if (progressRing && progressCircle && progressLabel) {
+          let ratio = 0
+          if (article) {
+            const rect = article.getBoundingClientRect()
+            const articleTop = rect.top + window.scrollY
+            const scrollable = Math.max(1, article.scrollHeight - window.innerHeight * 0.65)
+            ratio = Math.min(1, Math.max(0, (window.scrollY - articleTop + 140) / scrollable))
+          } else {
+            const maxScroll = Math.max(
+              1,
+              document.documentElement.scrollHeight - window.innerHeight,
+            )
+            ratio = Math.min(1, Math.max(0, window.scrollY / maxScroll))
+          }
+
+          const showRing = window.scrollY > 120 && !footerVisible
+          progressRing.classList.toggle('hidden', !showRing)
+          progressRing.classList.toggle('flex', showRing)
+
+          progressCircle.style.strokeDashoffset = `${circumference * (1 - ratio)}`
+
+          const minsLeft = Math.ceil(totalMinutes * (1 - ratio))
+          const pct = Math.round(ratio * 100)
+          const isDone = ratio >= 0.98
+          progressLabel.textContent = isDone ? '✓' : `${Math.max(1, minsLeft)}m`
+          progressCircle.classList.toggle('text-emerald-400', isDone)
+          progressCircle.classList.toggle('text-primary', !isDone)
+          progressLabel.classList.toggle('text-emerald-400', isDone)
+          progressLabel.classList.toggle('text-foreground', !isDone)
+          progressRing.classList.toggle('border-emerald-500/60', isDone)
+          progressRing.classList.toggle('border-border/60', !isDone)
+          progressRing.title = isDone
+            ? 'Finished reading (100%)'
+            : `${Math.max(1, minsLeft)} min left · ${pct}% read`
+        }
+      }
+
+      if (scrollToTopButton) {
         scrollToTopButton.addEventListener('click', () => {
           window.scrollTo({ top: 0, behavior: 'smooth' })
         })
-        window.addEventListener('scroll', () => {
-          const footerRect = footer.getBoundingClientRect()
-          const isFooterVisible = footerRect.top <= window.innerHeight
-          scrollToTopButton.classList.toggle(
-            'hidden',
-            window.scrollY <= 300 || isFooterVisible,
-          )
-        })
       }
+
+      window.addEventListener('scroll', updateReadingProgress, { passive: true })
+      window.addEventListener('resize', updateReadingProgress, { passive: true })
+      updateReadingProgress()
     })
   </script>
-  <TextSelectionSharer client:load />
+  <TextSelectionSharer
+    client:load
+    canonicalUrl={new URL(Astro.url.pathname, Astro.site).toString()}
+    postTitle={post.data.title}
+  />
   <SubscribeModal client:load />
 </Layout>

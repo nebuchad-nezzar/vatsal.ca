@@ -1,9 +1,10 @@
 ---
-name: 'Detecting Parkinson Disease using ML Techniques'
-description: 'An in-depth Data science project on the Validity of Parkinson disease via voiced data and handwritten data.'
-tags: ['commercial', 'team', 'html', 'figma']
+name: 'Multimodal Acoustic & Kinematic Biomarker Classification'
+description: 'Machine learning classification pipeline evaluating vocal frequency perturbations and kinematic spiral telemetry for early neurological screening.'
+tags: ['Python', 'Scikit-Learn', 'Signal Processing', 'Biomedical ML']
 image: '../../assets/projects/mri.png'
-link: 'https://vatsal.ca'
+link: 'https://github.com/nebuchad-nezzar'
 startDate: '2023-05-05'
 endDate: '2023-09-23'
+draft: true
 ---

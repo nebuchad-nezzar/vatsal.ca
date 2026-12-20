@@ -103,24 +103,26 @@
     }
 
     :where(table):not(:where([class~='not-prose'], [class~='not-prose'] *)) {
-      @apply mx-auto my-6 block max-w-fit overflow-x-auto text-sm;
+      @apply border-border bg-secondary/60 mx-auto my-7 block w-fit max-w-full border-collapse overflow-x-auto rounded-lg border text-xs shadow-sm;
     }
 
     :where(thead):not(:where([class~='not-prose'], [class~='not-prose'] *)) {
-      @apply border-muted-foreground/30 border-b;
+      @apply bg-muted/95 border-border border-b;
     }
 
     :where(th):not(:where([class~='not-prose'], [class~='not-prose'] *)) {
-      @apply px-4 py-2 font-medium;
+      @apply text-primary px-3.5 py-2.5 text-[11px] font-semibold tracking-wider whitespace-nowrap uppercase;
       @apply text-left [&[align=center]]:text-center [&[align=right]]:text-right;
     }
 
-    :where(tr):not(:where([class~='not-prose'], [class~='not-prose'] *)) {
-      @apply border-muted-foreground/30 border-y first:border-t-0 last:border-b-0;
+    :where(tbody tr):not(
+        :where([class~='not-prose'], [class~='not-prose'] *)
+      ) {
+      @apply border-border/50 even:bg-background/35 hover:bg-primary/5 border-b transition-colors last:border-b-0;
     }
 
     :where(td):not(:where([class~='not-prose'], [class~='not-prose'] *)) {
-      @apply text-foreground/80 small fix-margin px-4 py-2 align-top break-words;
+      @apply text-foreground/85 fix-margin px-3.5 py-2.5 align-middle text-xs leading-5 tabular-nums;
       @apply text-left [&[align=center]]:text-center [&[align=right]]:text-right;
     }
 

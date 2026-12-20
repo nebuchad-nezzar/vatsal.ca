@@ -13,48 +13,35 @@ type Technologies = {
   [key: string]: Category[]
 }
 
-// 4 Premier Holistic Pillars for Homepage Landing
+// 3 Focused Pillars aligned strictly with Quantitative Systems, Derivatives & Financial AI
 const technologies: Technologies = {
-  'Languages & Performance Computing': [
-    { text: 'C++20 / C++23', logo: 'simple-icons:cplusplus' },
-    { text: 'Python', logo: 'simple-icons:python' },
-    { text: 'Rust', logo: 'simple-icons:rust' },
-    { text: 'CUDA (GPU)', logo: 'lucide:zap' },
+  'Languages & Data Infrastructure': [
+    { text: 'Python (asyncio)', logo: 'simple-icons:python' },
     { text: 'SQL', logo: 'lucide:database' },
-    { text: 'Cython', logo: 'simple-icons:python' },
-    { text: 'Julia', logo: 'simple-icons:julia' },
+    { text: 'TimescaleDB', logo: 'lucide:database' },
+    { text: 'PostgreSQL', logo: 'lucide:database' },
+    { text: 'TypeScript', logo: 'lucide:cpu' },
+    { text: 'C++', logo: 'simple-icons:cplusplus' },
     { text: 'R', logo: 'simple-icons:r' },
-    { text: 'Bash', logo: 'lucide:terminal' },
+    { text: 'Docker', logo: 'mdi:docker' },
   ],
-  'Quantitative Trading & Alpha Strategies': [
-    { text: 'Statistical Arbitrage', logo: 'lucide:bar-chart' },
-    { text: 'Market Microstructure', logo: 'lucide:activity' },
-    { text: 'Order Book Dynamics (L2/L3)', logo: 'lucide:layers' },
-    { text: 'Option Pricing & Volatility Skew', logo: 'lucide:line-chart' },
-    { text: 'Factor Models & Alpha Signals', logo: 'lucide:trending-up' },
-    { text: 'Portfolio Optimization', logo: 'lucide:pie-chart' },
-    { text: 'Risk Management (VaR / ES)', logo: 'lucide:shield' },
-    { text: 'Execution Algorithms (VWAP/TWAP)', logo: 'lucide:cpu' },
+  'Quantitative Systems & Derivatives': [
+    { text: 'Options Pricing & Greeks', logo: 'lucide:line-chart' },
+    { text: 'Implied Volatility Surfaces', logo: 'lucide:activity' },
+    { text: 'Systematic Backtesting', logo: 'lucide:refresh-cw' },
+    { text: 'Portfolio Reconciliation', logo: 'lucide:layers' },
+    { text: 'Risk Analytics (VaR / ES)', logo: 'lucide:shield' },
+    { text: 'Interactive Brokers API', logo: 'lucide:network' },
+    { text: 'Event-Driven Pipelines', logo: 'lucide:zap' },
   ],
-  'Quant Research & ML Frameworks': [
-    { text: 'QuantConnect / LEAN', logo: 'lucide:line-chart' },
-    { text: 'QuantLib', logo: 'lucide:briefcase' },
-    { text: 'Polars (Fast DataFrames)', logo: 'lucide:zap' },
-    { text: 'PyTorch (Quant ML)', logo: 'simple-icons:pytorch' },
+  'Research, ML & Financial AI': [
     { text: 'Pandas & NumPy', logo: 'simple-icons:pandas' },
     { text: 'SciPy & Statsmodels', logo: 'lucide:calculator' },
-    { text: 'TA-Lib', logo: 'lucide:chart-line' },
-    { text: 'Zipline / Backtrader', logo: 'lucide:refresh-cw' },
-  ],
-  'Low-Latency Systems & Tick Infrastructure': [
-    { text: 'FIX Protocol', logo: 'lucide:network' },
-    { text: 'UDP Multicast / ITCH & OUCH', logo: 'lucide:zap' },
-    { text: 'Kernel Bypass (Solarflare)', logo: 'lucide:cpu' },
-    { text: 'KDB+ / q', logo: 'lucide:database' },
-    { text: 'ClickHouse (L2/L3 Analytics)', logo: 'simple-icons:clickhouse' },
-    { text: 'Linux Kernel Tuning', logo: 'simple-icons:linux' },
-    { text: 'Docker & Kubernetes', logo: 'mdi:docker' },
-    { text: 'ZeroMQ & Shared Memory IPC', logo: 'lucide:network' },
+    { text: 'PyTorch', logo: 'simple-icons:pytorch' },
+    { text: 'Factor Models & Attribution', logo: 'lucide:trending-up' },
+    { text: 'Pydantic & Data Validation', logo: 'lucide:shield' },
+    { text: 'FastAPI & WebSockets', logo: 'lucide:network' },
+    { text: 'LLM & Agentic Workflows', logo: 'lucide:bar-chart' },
   ],
 }
 

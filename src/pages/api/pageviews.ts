@@ -328,17 +328,20 @@ export const POST: APIRoute = async (context) => {
     const key = `pageviews:${path}`;
     const visitPathKey = `visits:${path}`;
 
+    // Check unique visit per IP per path per day BEFORE kicking off parallel writes
+    // (avoiding unhandled rejections if Redis fetch fails during the awaits below)
+    const isNewPathVisit = await redis.set(sessionKey, '1', { nx: true, ex: 86400 });
+    const isNewDailyVisitor = await redis.set(dailyVisitKey, '1', { nx: true, ex: 86400 });
+
     const promises: Promise<any>[] = [
       redis.incr(key),
       redis.incr('pageviews:total')
     ];
 
-    // Check unique visit per IP per path per day
-    const isNewPathVisit = await redis.set(sessionKey, '1', { nx: true, ex: 86400 });
     if (isNewPathVisit) {
       promises.push(redis.incr(visitPathKey));
       promises.push(redis.incr('visits:total'));
-      
+
       // Attribution Tracking (only record once per path visit to avoid skew)
       const referrer = url.searchParams.get('referrer');
       const utmSource = url.searchParams.get('utm_source');
@@ -353,11 +356,9 @@ export const POST: APIRoute = async (context) => {
       }
     }
 
-    // Check unique visitor for today for time-range daily totals
-    const isNewDailyVisitor = await redis.set(dailyVisitKey, '1', { nx: true, ex: 86400 });
     if (isNewDailyVisitor) {
       promises.push(redis.incr(`visits:date:${today}`));
-      
+
       // New vs Returning Tracking
       const isNewUser = url.searchParams.get('is_new') === 'true';
       if (isNewUser) {

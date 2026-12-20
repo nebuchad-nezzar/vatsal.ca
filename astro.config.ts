@@ -24,6 +24,9 @@ export default defineConfig({
   integrations: [expressiveCode(), mdx(), react(), sitemap(), icon()],
   vite: {
     plugins: [tailwindcss()],
+    resolve: {
+      dedupe: ['react', 'react-dom'],
+    },
     ssr: {
       noExternal: ['react-tweet'],
     },

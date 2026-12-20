@@ -16,7 +16,6 @@ import Laboratory from '@/components/Laboratory.astro'
 import FollowButtons from '@/components/react/FollowButtons'
 import ThreeGlobe from '@/components/react/ThreeGlobe'
 import WorldClocks from '@/components/react/WorldClocks'
-import ServicesAndIndustries from '@/components/react/ServicesAndIndustries'
 
 const blog = await getRecentPosts(SITE.featuredPostCount)
 ---
@@ -47,32 +46,17 @@ const blog = await getRecentPosts(SITE.featuredPostCount)
         /ˈvʌt.səl/ &bull; <span class="font-medium">he/him</span>
       </p>
       <p class="text-muted-foreground text-sm">
-        <span class="font-medium">Quantitative Researcher | AI Engineer | Data Scientist | Developer</span>
+        <span class="font-medium">Quantitative Developer | Systems Engineer | Derivatives & Financial AI</span>
       </p>
     </div>
     <div class="p-6 pt-0">
       <p class="text-muted-foreground mb-4 text-sm leading-relaxed">
-        I transform market noise into actionable signals, build machine learning models that adapt and outperform, and engineer automated systems designed to run flawlessly under pressure.
+        Toronto-based Systems Engineer building deterministic trading infrastructure, multi-account portfolio automation, and real-time derivatives risk systems (Python/asyncio, TimescaleDB, SQL, TypeScript).
       </p>
       <p class="text-muted-foreground text-sm leading-relaxed">
-        Currently a Quantitative Researcher at a technology-focused hedge fund, where I develop proprietary trading strategies and AI-powered analytics. Outside the fund, I explore autonomous agents and next-generation quantitative systems.
+        M.Sc. in Analytics (AI), Northeastern University; pursuing a part-time M.Sc. in Financial Engineering. Focused on high-concurrency financial data pipelines, options analytics, and guardrailed AI workflows.
       </p>
       <FollowButtons client:load className="mt-4" />
-
-      <!-- Readiness Score Hyperlink Banner -->
-      <div class="mt-6 p-4 rounded-xl border border-blue-500/30 bg-blue-950/20 backdrop-blur-md flex flex-col sm:flex-row items-center justify-between gap-4">
-        <div class="space-y-1 text-center sm:text-left">
-          <div class="flex items-center justify-center sm:justify-start gap-2 text-[11px] font-mono text-blue-400">
-            <span class="flex h-2 w-2 rounded-full bg-blue-400 animate-pulse"></span>
-            Diagnostic Assessment
-          </div>
-          <h4 class="text-sm font-bold font-mono text-foreground">Is Your Firm Ready for AI & Automated Trading?</h4>
-          <p class="text-xs text-muted-foreground">Take our 60-second assessment to unlock your Engineering Readiness Score.</p>
-        </div>
-        <a href="/readiness" class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-mono text-xs font-semibold shrink-0 transition-all shadow-md shadow-blue-600/20 inline-flex items-center gap-1.5 cursor-pointer">
-          Get My Readiness Score &rarr;
-        </a>
-      </div>
     </div>
   </section>
 
@@ -81,7 +65,7 @@ const blog = await getRecentPosts(SITE.featuredPostCount)
     <div class="mb-4">
       <h2 class="text-2xl font-semibold mb-2">Skills & Technologies</h2>
       <p class="text-sm text-muted-foreground">
-        Production-grade tools, systems, and mathematical frameworks powering quantitative research, market microstructure, and algorithmic trading systems.
+        Core languages, quantitative systems, derivatives analytics, and financial data infrastructure.
       </p>
     </div>
     <ErrorBoundary client:load transition:persist="skills-error-boundary">
@@ -142,13 +126,10 @@ const blog = await getRecentPosts(SITE.featuredPostCount)
     </div>
   </section>
 
-  <!-- Services, Industries & Principles -->
-  <ServicesAndIndustries client:load />
-
   <!-- Laboratory -->
   <Laboratory />
 
-  <!-- Available Badge Divider -->
+  <!-- Location / Focus Divider -->
   <div class="mt-6 mb-2 relative">
     <div class="absolute inset-0 flex items-center" aria-hidden="true">
       <div class="w-full border-t border-border"></div>
@@ -159,7 +140,7 @@ const blog = await getRecentPosts(SITE.featuredPostCount)
           <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75"></span>
           <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500"></span>
         </span>
-        <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider">Available for Advisory & Engineering</span>
+        <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider">Toronto, ON · Quantitative & Investment Systems</span>
       </div>
     </div>
   </div>
@@ -170,13 +151,13 @@ const blog = await getRecentPosts(SITE.featuredPostCount)
       <h2 class="text-4xl sm:text-5xl md:text-6xl font-semibold tracking-tight text-foreground leading-tight">
         Let's talk
         <span class="block mt-2 text-transparent bg-clip-text bg-gradient-to-r from-primary via-primary/90 to-primary/75">
-          infrastructure
+          systems & markets
         </span>
       </h2>
     </div>
     <p class="text-lg sm:text-xl text-muted-foreground leading-relaxed max-w-xl mx-auto">
-      Into quantitative trading, AI agents, machine learning at scale, or rock-solid systems?<br />
-      I design, secure, and automate infrastructure and models that deliver alpha — reliably and at speed.
+      Working on quantitative infrastructure, derivatives risk, or guardrailed financial AI?<br />
+      Always happy to connect with engineers, researchers, and portfolio teams.
     </p>
     <div class="pt-2">
       <Link 

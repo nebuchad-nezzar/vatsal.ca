@@ -1,9 +1,10 @@
 ---
-name: 'Customer Behavior of NYC Taxi Ride Prediction'
-description: 'Analyzed historical taxi ride data to predict customer behavior and ride demand across New York City.'
-tags: ['Data Science', 'Feature Engineering', 'Machine Learning']
+name: 'NYC Mobility Demand & Spatio-Temporal Forecasting'
+description: 'Large-scale feature engineering and gradient-boosted spatio-temporal demand forecasting on historical NYC trip records.'
+tags: ['Python', 'XGBoost / Scikit-Learn', 'Feature Engineering', 'Time-Series']
 image: '../../assets/projects/taxi.jpg'
-link: 'https://idek.team'
+link: 'https://github.com/nebuchad-nezzar'
 startDate: '2024-08-24'
 endDate: '2024-08-29'
+draft: true
 ---

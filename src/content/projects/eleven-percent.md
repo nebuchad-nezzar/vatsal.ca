@@ -1,9 +1,10 @@
 ---
-name: 'Video Analytics'
-description: 'Built a video surveillance system based on the SSD MobileNet architecture, utilizing centroid tracking for object detection.'
-tags: ['commercial', 'freelance', 'shopify', 'figma']
+name: 'Real-Time Object Detection & Centroid Tracking Pipeline'
+description: 'Computer vision inference and multi-object tracking pipeline built on the SSD MobileNet architecture with centroid state tracking for real-time video streams.'
+tags: ['Python', 'PyTorch / OpenCV', 'SSD MobileNet', 'Real-Time Inference']
 image: '../../assets/projects/videoana.webp'
-link: 'https://vatsal.ca'
+link: 'https://github.com/nebuchad-nezzar'
 startDate: '2024-01-10'
 endDate: '2024-06-10'
+draft: true
 ---
