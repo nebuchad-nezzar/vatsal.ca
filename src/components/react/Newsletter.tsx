@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useId, useState, type FormEvent } from 'react'
 import { Mail, Loader2, CheckCircle2, AlertCircle, ArrowRight, User } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
@@ -11,6 +11,7 @@ interface NewsletterProps {
 type Status = 'idle' | 'loading' | 'success' | 'error'
 
 const Newsletter: React.FC<NewsletterProps> = ({ className }) => {
+  const consentId = useId()
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
   const [consent, setConsent] = useState(false)
@@ -168,7 +169,7 @@ const Newsletter: React.FC<NewsletterProps> = ({ className }) => {
         <div className="flex items-start gap-3 pl-1">
           <input
             type="checkbox"
-            id="newsletter-consent-footer"
+            id={consentId}
             checked={consent}
             onChange={(e) => setConsent(e.target.checked)}
             disabled={status === 'loading'}
@@ -176,7 +177,7 @@ const Newsletter: React.FC<NewsletterProps> = ({ className }) => {
             required
           />
           <label
-            htmlFor="newsletter-consent-footer"
+            htmlFor={consentId}
             className="text-[10px] uppercase tracking-wide text-muted-foreground leading-tight cursor-pointer select-none"
           >
             {NEWSLETTER_CONSENT_TEXT?.text || 'I agree to receive newsletter emails.'}{' '}
