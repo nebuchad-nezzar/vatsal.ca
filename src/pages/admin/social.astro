@@ -1,0 +1,53 @@
+---
+export const prerender = false
+import Layout from '@/layouts/Layout.astro'
+import { verifySessionCookie } from '@/lib/totp'
+import XThreadManager from '@/components/react/XThreadManager'
+
+const runtimeEnv = (Astro.locals as any).runtime?.env || (Astro.locals as any).env || {}
+const secretBase32 =
+  runtimeEnv.ADMIN_2FA_SECRET ||
+  import.meta.env.ADMIN_2FA_SECRET ||
+  'H7K2MAN4PAREWVYT'
+
+const cookieHeader = Astro.request.headers.get('cookie')
+const isAuthenticated = await verifySessionCookie(cookieHeader, secretBase32)
+
+if (!isAuthenticated) {
+  return Astro.redirect('/admin')
+}
+---
+
+<Layout class="max-w-5xl">
+  <div class="max-w-5xl mx-auto py-10 px-4 sm:px-6 lg:px-8 space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/10 pb-6">
+      <div class="space-y-1">
+        <div class="flex items-center gap-2 text-xs font-mono text-muted-foreground">
+          <a href="/admin" class="hover:text-foreground transition-colors">← Admin Console</a>
+          <span>/</span>
+          <span class="text-sky-400">X Thread Manager</span>
+        </div>
+        <h1 class="text-2xl font-bold text-foreground">X Thread Scheduler & Reply Manager</h1>
+        <p class="text-sm text-muted-foreground">
+          Compose multi-tweet threads, schedule release windows, resume partial publishes, and post follow-up replies directly to live thread chains.
+        </p>
+      </div>
+    </div>
+
+    <XThreadManager client:load />
+
+    <div class="rounded-xl border border-white/10 bg-[#0a0a0a] p-5 space-y-2 text-xs font-mono text-muted-foreground">
+      <p class="text-foreground font-semibold">Automated Cron Trigger Setup</p>
+      <p>
+        Add these Cloudflare Worker Secrets via <code class="text-sky-300">wrangler secret put &lt;NAME&gt;</code>:
+        <code class="text-zinc-200">X_API_KEY</code>, <code class="text-zinc-200">X_API_SECRET</code>,
+        <code class="text-zinc-200">X_ACCESS_TOKEN</code>, <code class="text-zinc-200">X_ACCESS_TOKEN_SECRET</code>,
+        and <code class="text-zinc-200">SOCIAL_CRON_SECRET</code>.
+      </p>
+      <p>
+        Then ping <code class="text-sky-300">POST https://vatsal.ca/api/admin/x/run-due</code> every 5 minutes with header
+        <code class="text-zinc-200">Authorization: Bearer &lt;SOCIAL_CRON_SECRET&gt;</code> (e.g., via cron-job.org or GitHub Actions).
+      </p>
+    </div>
+  </div>
+</Layout>
