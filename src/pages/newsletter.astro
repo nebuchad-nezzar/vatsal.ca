@@ -2,7 +2,7 @@
 export const prerender = true
 import PageHead from '@/components/PageHead.astro'
 import Layout from '@/layouts/Layout.astro'
-import Newsletter from '@/components/react/Newsletter'
+import NewsletterForm from '@/components/react/Newsletter'
 import { Icon } from 'astro-icon/components'
 ---
 
@@ -30,7 +30,7 @@ import { Icon } from 'astro-icon/components'
       </div>
 
       <div class="pt-1">
-        <Newsletter client:load />
+        <NewsletterForm client:load />
       </div>
     </section>
 
