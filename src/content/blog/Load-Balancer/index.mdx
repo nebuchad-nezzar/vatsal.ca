@@ -4,7 +4,7 @@ description: 'Round-robin looks fair on a whiteboard—until one slow server tur
 date: 2025-08-15
 tags: ['System-Design', 'Distributed Systems', 'Infrastructure', 'Load Balancing']
 image: 'assets/banner.jpg'
-authors: ['enscribe']
+authors: ['vatsal']
 ---
 
 import Callout from '@/components/Callout.astro'
@@ -72,7 +72,7 @@ To see why, I ran a **discrete-event queueing simulation** (`8,000` requests arr
 | **Least-Connections** | `3.61 ms` | `14.7 ms` | **`34.5 ms`** | Routes to lowest active in-flight count across all nodes |
 | **Peak EWMA (Latency-Aware)** | `3.80 ms` | **`12.0 ms`** | **`17.7 ms`** | Scores nodes by `EWMA_latency × (in_flight + 1)` — **`550×` faster p99!** |
 
-Look at what Figure 2 (`lb02_routing_algorithms_sim.png`) reveals:
+Look at what Figure 2 reveals:
 1. **Round-Robin is blind to queue depth.** Even though 4 out of 5 servers are healthy and fast, Round-Robin stubbornly sends `20%` of all traffic to the degraded node. Its queue grows unbounded, pushing **`p99` latency to `9.76 seconds`**!
 2. **Least-Connections** adapts immediately: because requests linger longer on the slow node, its active connection count stays elevated, so new traffic naturally drains to the 4 healthy servers (`p99 = 34.5 ms`).
 3. **Power of Two Choices (P2C)** (*Mitzenmacher, 2001*): In large clusters (`100+` nodes) with multiple distributed load balancers, scanning global connection counts causes lock contention and **herd behavior** (every LB simultaneously piles onto the single lowest-load node). Picking just **2 random servers** and choosing the less busy one achieves exponentially lower maximum queue length in $O(1)$ time!

@@ -4,7 +4,7 @@ description: 'Modulo hashing works great right up until one server dies and 75% 
 date: 2024-07-24
 tags: ['System Design', 'Distributed Systems', 'Consistent Hashing', 'Caching']
 image: 'assets/banner.jpg'
-authors: ['enscribe']
+authors: ['vatsal']
 ---
 
 import Callout from '@/components/Callout.astro'
@@ -29,7 +29,7 @@ As long as $N$ never changes, modulo hashing distributes keys uniformly and look
 
 ![Cache Stampede Proof: Modulo Hashing vs. Consistent Hashing](assets/ch01_modulo_reshuffle_disaster.png)
 
-I simulated `10,000` MD5-hashed keys across both topology changes (`ch01_modulo_reshuffle_disaster.png`):
+I simulated `10,000` MD5-hashed keys across both topology changes:
 
 | Topology Event (`10,000` Keys) | **Naive `hash(k) % N`** | **Consistent Hashing (`150` Vnodes)** | Theoretical Ideal ($1/N$) |
 | :--- | :---: | :---: | :---: |
@@ -50,7 +50,7 @@ Because changing the divisor $N$ alters the remainder `hash(k) % N` for almost e
 
 ![The Consistent Hash Ring: Clockwise Lookup & Isolated Node Failure](assets/ch02_hash_ring_mechanics.png)
 
-Look at what happens in Figure 2 (`ch02_hash_ring_mechanics.png`) when **Server `S1` crashes**:
+Look at what happens in Figure 2 when **Server `S1` crashes**:
 * Keys that previously walked clockwise into `S1` (like `k1`) simply keep walking clockwise until they land on **`S2`**.
 * Every other key on the ring (`k0 → S0`, `k2 → S2`, `k3 → S3`) **never moves**.
 * When you add a new server `S4` between `S3` and `S0`, it *only* takes over the slice of keys falling between `S3` and `S4`.
@@ -69,7 +69,7 @@ The fix—popularized by **Amazon Dynamo** (*DeCandia et al., 2007*)—is **Virt
 
 ![Virtual Nodes Collapsing Shard Load Skew Across 8 Servers](assets/ch03_virtual_nodes_load_balance.png)
 
-My `10,000`-key simulation across 8 physical servers (`ch03_virtual_nodes_load_balance.png`) shows how fast Vnodes eliminate skew:
+My `10,000`-key simulation across 8 physical servers shows how fast Vnodes eliminate skew:
 
 | Virtual Nodes per Server ($V$) | Load Std Dev (% of Ideal) | Max / Min Server Ratio | Production Verdict |
 | :--- | :---: | :---: | :--- |

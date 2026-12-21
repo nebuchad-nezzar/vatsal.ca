@@ -1,0 +1,350 @@
+---
+title: 'Algorithmic Market-Making'
+description: 'Limit order books, Avellaneda–Stoikov inventory skew, and the microstructure of bid-ask spreads.'
+date: 2026-12-20
+tags: ['Quant', 'Market Making', 'Microstructure', 'Avellaneda-Stoikov', 'Order Book', 'Interview Prep']
+image: 'assets/banner.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+A market maker's job sounds like a terrible business plan: stand in the middle of an electronic exchange, offer to buy from anyone who wants to sell, offer to sell to anyone who wants to buy, and accept the fact that whenever someone actually knows where the stock is going next, **you are the person on the other side of their trade**.
+
+If a pension fund dumps 200,000 shares of `NVDA`, or a macro fund lifts every offer on `ES` futures ten milliseconds after a CPI print, the market maker absorbs the hit. Yet firms like Jane Street, Citadel Securities, Virtu, and Optiver turn that seemingly suicidal obligation into one of the highest-Sharpe businesses in modern finance—Virtu famously went **1,238 trading days with only a single losing day** prior to its IPO.
+
+How? Not by predicting where `SPY` will be next month. Market makers do not forecast macro trends—they run a **high-speed inventory and information-asymmetry engine**. Their entire business boils down to solving two competing risks every millisecond:
+1. **Inventory Risk:** Holding too much stock in one direction while the market drifts against you.
+2. **Adverse Selection (Toxic Flow):** Getting picked off by informed traders who know the true fair value has already moved.
+
+Below, I walk through algorithmic market-making from intuitive first principles to the exact stochastic control equations used on real desks: **Limit Order Book mechanics and Microprice**, **Glosten–Milgrom adverse selection**, **Avellaneda–Stoikov optimal quoting**, **Guéant–Lehalle inventory caps**, **post-fill markout curves**, **FIFO queue priority**, **maker-taker fee economics**, and **low-latency execution architecture**—supported by live Monte Carlo simulations and a quick interview revision checklist at the end.
+
+---
+
+## The Core Intuition: The Currency Booth at the Airport
+
+Before touching a single differential equation, think about a currency exchange booth at an airport.
+
+The booth posts two prices on a digital board:
+* **Bid (`$0.99`):** The price at which the booth will **buy** Euros from arriving travelers.
+* **Ask (`$1.01`):** The price at which the booth will **sell** Euros to departing travelers.
+
+The booth does not care whether the Euro is going to `$1.10` or `$0.90` next year. If one traveler sells `€1,000` at `$0.99` and another traveler buys `€1,000` at `$1.01` five minutes later, the booth finishes with **zero Euros in inventory** and **`$20` of riskless profit**—the **Bid-Ask Spread**.
+
+Now imagine two things that can ruin the booth's afternoon:
+1. **One-Sided Inventory Pileup:** Ten tour buses arrive from Paris at once. Everyone wants to sell Euros, nobody wants to buy. Suddenly the booth is sitting on `€500,000` of unhedged inventory. If the ECB cuts rates an hour later and the Euro drops `2%`, the booth loses **`$10,000`**—erasing a week of spread income. What does a smart booth operator do? **Skew the quotes lower** (drop the Bid to `$0.985` to discourage more sellers, and drop the Ask to `$1.005` to attract buyers) until inventory drains back toward zero!
+2. **Informed Counterparties (Adverse Selection):** Suppose a traveler walks up to the booth holding a Bloomberg terminal on their phone—they just saw breaking news that the Euro jumped to `$1.03`, while the booth's board still says Ask `$1.01`. They buy every Euro the booth has at `$1.01` and walk away with an instant `$0.02` profit straight out of the booth's pocket.
+
+**That is the entire field of algorithmic market-making.** Every equation from Glosten–Milgrom to Avellaneda–Stoikov is simply a mathematically rigorous way to automate those exact two instincts—**skewing quotes to control inventory** and **widening or pulling quotes to survive informed flow**—at microsecond speed.
+
+---
+
+## Anatomy of a Limit Order Book: Midprice vs. Microprice
+
+Modern electronic exchanges (Nasdaq, CME, NYSE, Binance) match buyers and sellers inside a **Central Limit Order Book (CLOB)**. Every order falls into one of two roles:
+* **Passive Limit Orders (Liquidity Makers):** Rest on the book at a specific price waiting to be filled. Makers earn the bid-ask spread (and often an exchange rebate), but face execution uncertainty and adverse selection.
+* **Aggressive Market Orders (Liquidity Takers):** Cross the spread immediately to execute against resting limit orders. Takers guarantee instant fills, but pay the half-spread plus taker fees.
+
+At any instant, the highest resting buy price is the **Best Bid** ($P_b$, with queue depth $Q_b$) and the lowest resting sell price is the **Best Ask** ($P_a$, with queue depth $Q_a$).
+
+### Why Market Makers Never Quote Around Raw Midprice
+A beginner quotes symmetrically around the arithmetic **Midprice**:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$S_{\text{mid}} = \frac{P_b + P_a}{2}$$
+
+</div>
+
+In the chart above to see why raw midprice is a trap. Suppose the Best Bid is `$99.99` with **`1,450` shares** stacked behind it, while the Best Ask is `$100.01` with only **`320` shares** left. The arithmetic midprice is `$100.00`—yet clearly the thin `$100.01` offer is about to get wiped out and the next tick is far more likely to move **up** than down!
+
+![Anatomy of a Limit Order Book: Bid/Ask Depth, Spread & Volume-Weighted Microprice](assets/mm01_lob_anatomy_diagram.png)
+
+Instead of raw midprice, market makers anchor their fair value to the **Volume-Weighted Microprice** (*Stoikov, 2018*):
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$S_{\text{micro}} = \frac{P_a Q_b + P_b Q_a}{Q_b + Q_a} = P_b \cdot (1 - I) + P_a \cdot I, \qquad I = \frac{Q_b}{Q_b + Q_a}$$
+
+</div>
+
+Notice the counter-intuitive weighting: the Ask price $P_a$ is weighted by the **Bid size $Q_b$**!
+* When $Q_b \gg Q_a$ ($I \to 1$), heavy buying pressure pushes the Microprice right up against the Best Ask (`$100.0064` in the chart above), warning the market maker: *"Do NOT sell passively at `$100.01` right now—you are about to get run over!"*
+* When $Q_a \gg Q_b$ ($I \to 0$), heavy selling pressure drags the Microprice down toward the Best Bid.
+
+Simply switching your fair-value anchor from raw Midprice to Microprice (plus multi-level **Order Flow Imbalance**) eliminates a massive chunk of short-horizon adverse selection before you even add inventory math.
+
+---
+
+## Adverse Selection: The Glosten–Milgrom (1985) Model
+
+Why does a bid-ask spread exist even on a zero-fee exchange with risk-neutral market makers who have infinite capital? **Lawrence Glosten and Paul Milgrom (1985)** gave the classic answer: **information asymmetry**.
+
+Imagine an asset whose true hidden value $V$ will soon be revealed as either high ($V_H = 101$) or low ($V_L = 99$), with current market-maker belief $p_t = \mathbb{P}(V = V_H)$. Arriving traders come from two populations:
+* **Informed Traders (fraction $\alpha$):** Know the true $V$. If $V = V_H$, they always buy; if $V = V_L$, they always sell.
+* **Uninformed / Noise Traders (fraction $1 - \alpha$):** Trade for liquidity or rebalancing reasons—50% buy, 50% sell regardless of $V$.
+
+A competitive, risk-neutral market maker sets the Ask price equal to the **expected value *given* that someone just chose to buy**, and the Bid price equal to the **expected value *given* that someone just chose to sell** (Bayes' Rule!):
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\text{Ask}_t = \mathbb{E}[V \mid \text{Buy}], \qquad \text{Bid}_t = \mathbb{E}[V \mid \text{Sell}]$$
+
+</div>
+
+At a 50/50 prior ($p_0 = 0.5$), working out Bayes' theorem gives a remarkably clean closed-form formula for the zero-profit bid-ask spread:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\text{Ask}_0 - \text{Bid}_0 = \alpha (V_H - V_L)$$
+
+</div>
+
+![Glosten-Milgrom (1985): How Adverse Selection Forces the Spread Open & Drives Price Discovery](assets/mm02_glosten_milgrom_adverse_selection.png)
+
+In the chart above:
+1. **The spread is an insurance premium against informed flow.** If $\alpha = 0$ (zero informed traders), the spread collapses to zero. When $\alpha$ jumps from `8%` (calm retail equity flow) to `35%` (pre-earnings or macro release), the break-even spread widens more than **`4×`** (`$0.16 → $0.70`).
+2. **Every trade updates fair value.** Notice in the left panel how the market maker starts at `$100.00` without knowing $V = 101$. Because informed buyers steadily arrive, every buy fill pushes the Bayesian belief $p_t$ higher—causing both Bid and Ask to walk smoothly upward until the market discovers `$101.00` and the spread shrinks back down!
+3. **The Desk Rule:** A market maker makes money on the $(1 - \alpha)$ uninformed traders and **loses money on every single trade** with the $\alpha$ informed traders. Profitability requires strictly that your spread revenue from noise flow exceeds your adverse-selection losses to toxic flow.
+
+---
+
+## The Avellaneda–Stoikov (2008) Optimal Market-Making Model
+
+Glosten–Milgrom explains *information risk*, but ignores *inventory risk*. In 2008, **Marco Avellaneda and Sasha Stoikov** (*Avellaneda & Stoikov, 2008*) solved the exact continuous-time stochastic optimal control problem for a risk-averse market maker managing inventory over a finite trading session $[0, T]$. This paper is the **Black–Scholes of algorithmic market-making**—and the single most frequently tested model in quant interviews.
+
+### The Setup
+1. **Midprice Diffusion:** The reference midprice $S_t$ follows arithmetic Brownian motion: $dS_t = \sigma\, dW_t$.
+2. **Limit Order Fill Intensity (Poisson Arrivals):** If you quote a Bid at distance $\delta^b = S_t - p^b$ below midprice and an Ask at distance $\delta^a = p^a - S_t$ above midprice, incoming market orders hit your quotes as Poisson processes whose fill rates decay exponentially with distance from midprice:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\lambda^b(\delta^b) = A e^{-\kappa \delta^b}, \qquad \lambda^a(\delta^a) = A e^{-\kappa \delta^a}$$
+
+</div>
+
+Here, $A$ is the baseline order arrival rate at the touch, and $\kappa > 0$ measures **order-book liquidity density** (high $\kappa$ means tight, competitive books where stepping even 1 tick away kills your fill rate).
+3. **Objective (CARA Exponential Utility):** The market maker maximizes expected exponential utility of terminal wealth $X_T + q_T S_T$ with **risk-aversion parameter $\gamma > 0$**:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$u(x, s, q, t) = \sup_{\delta^b, \delta^a} \; \mathbb{E}_t\!\left[ -\exp\!\left(-\gamma (X_T + q_T S_T)\right) \right]$$
+
+</div>
+
+### The Two Famous Closed-Form Equations
+Solving the **Hamilton–Jacobi–Bellman (HJB)** equation via an asymptotic expansion around $q = 0$ yields two remarkably intuitive formulas that every quant should know cold:
+
+#### Step 1: The Reservation (Indifference) Price $r(s, q, t)$
+This is the market maker's *personal* fair value for the asset given current inventory $q$:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$r(s, q, t) = s - q \gamma \sigma^2 (T - t)$$
+
+</div>
+
+Look how clean the physics are:
+* **If you are flat ($q = 0$):** Your reservation price equals market midprice ($r = s$).
+* **If you are long ($q > 0$):** Your reservation price shifts **below** midprice ($r < s$). You are holding unwanted risk, so you value the next share *less* than the market does—shifting BOTH your Bid and Ask downward so you sell quickly and stop buying!
+* **If you are short ($q < 0$):** Your reservation price shifts **above** midprice ($r > s$), pulling both quotes upward to buy back your short fast!
+* **Scaling:** The skew grows linearly with inventory $q$, risk aversion $\gamma$, **variance** $\sigma^2$, and remaining time $(T - t)$.
+
+#### Step 2: The Optimal Bid-Ask Spread $\delta^a + \delta^b$
+Centered symmetrically around the shifted **reservation price** $r(s, q, t)$, the optimal total spread is:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\delta^a + \delta^b = \underbrace{\gamma \sigma^2 (T - t)}_{\text{Inventory Variance Charge}} + \underbrace{\frac{2}{\gamma} \ln\!\left(1 + \frac{\gamma}{\kappa}\right)}_{\text{Liquidity / Fill-Rate Term}}$$
+
+</div>
+
+So your actual posted exchange quotes are simply:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$p^b_t = r(s, q, t) - \frac{\delta^a + \delta^b}{2}, \qquad p^a_t = r(s, q, t) + \frac{\delta^a + \delta^b}{2}$$
+
+</div>
+
+Notice the subtle beauty of the second term $\frac{2}{\gamma}\ln(1 + \gamma/\kappa)$: even as risk aversion $\gamma \to 0$ (a completely risk-neutral market maker!), by L'Hôpital's rule $\frac{2}{\gamma}\ln(1 + \gamma/\kappa) \to \frac{2}{\kappa} > 0$! Why? Because you still must quote a positive spread to maximize **spread × fill probability** (the monopoly pricing term against exponential arrival decay $\kappa$)!
+
+![Avellaneda-Stoikov (2008): Reservation Price Shift & Asymmetric Inventory Skew](assets/mm03_reservation_price_skew.png)
+
+In the chart above: when inventory hits $q = +6$ shares (long), the Ask quote drops right down near (or even slightly below) midprice to dump inventory rapidly, while the Bid quote retreats far below midprice so you stop accumulating more shares.
+
+---
+
+## Empirical Simulation: Symmetric Quoting vs. Avellaneda–Stoikov vs. Inventory Caps
+
+To see how violently inventory skew transforms a market maker's P&L profile, I ran a **1,000-session Monte Carlo simulation** (`200` decision steps per session, $S_0 = 100, \sigma = 2.0, T = 1.0, \gamma = 0.10, \kappa = 1.5, A = 140$) comparing three strategies on the **exact same random midprice paths and order-arrival draws**:
+1. **Naive Symmetric Quoting:** Posts the exact same spread width $\delta^a + \delta^b$, but centered around raw midprice $S_t$ (zero inventory skew).
+2. **Avellaneda–Stoikov (2008):** Centers the spread around the inventory-skewed reservation price $r(s, q, t)$.
+3. **Guéant–Lehalle–Fernandez-Tapia (2013) Inventory-Capped MM:** Adds a hard inventory bound $|q| \le 4$ (stops quoting the offending side once max inventory is reached, matching real institutional risk limits).
+
+![Inside One Avellaneda-Stoikov Trading Session: Quotes, Inventory Mean-Reversion & Spread Capture](assets/mm04_avellaneda_stoikov_single_path.png)
+
+Look at the middle panel of the chart above: during a single trading session, the Naive Symmetric market maker's inventory (red dashed line) drifts aimlessly out to `+10` and `-12` shares—turning a spread-capture strategy into a random directional gamble. The Avellaneda–Stoikov market maker's inventory (gold line) **mean-reverts tightly around zero** all day long, producing a smooth, steadily climbing mark-to-market P&L curve!
+
+![1,000-Session Monte Carlo Benchmark: Symmetric Quoting vs. Avellaneda-Stoikov vs. Inventory-Capped](assets/mm05_symmetric_vs_as_monte_carlo.png)
+
+| Market-Making Strategy (`1,000` Sessions) | Mean Session P&L | **P&L Std Dev** | **Session Sharpe** | **Terminal Inventory Std ($q_T$)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Naive Symmetric Quoting** | `$68.37` | `$12.83` | `5.33` | `8.37` shares |
+| **Avellaneda–Stoikov (2008)** | `$64.94` | **`$6.48` (`-49.5%`)** | **`10.01`** | **`2.96` (`-64.6%`)** |
+| **Guéant–Lehalle Capped (`\|q\| ≤ 4`)** | `$64.44` | **`$6.43` (`-49.9%`)** | **`10.02`** | **`2.28` (`-72.8%`)** |
+
+Look at what that table proves: by giving up just **`5%`** of gross spread revenue (`$68.37 → $64.94`), Avellaneda–Stoikov inventory skew **cuts P&L standard deviation in half (`-49.5%`)**, **nearly doubles Sharpe (`5.33 → 10.01`)**, and **slashes end-of-day inventory drift by `64.6%`** (`72.8%` with a hard `|q| ≤ 4` cap)!
+
+### Tuning Risk Aversion ($\gamma$) and Book Density ($\kappa$)
+In practice, $\gamma$ is the knob that places your desk along the **Mean-Variance Pareto Frontier**:
+* **Tiny $\gamma$ (`0.01`):** Aggressive spread capture, high mean P&L, but wide inventory swings and massive variance.
+* **High $\gamma$ (`0.40–0.80`):** Ultra-tight inventory control and smooth P&L, but wide quotes reduce fill frequency and cap total daily revenue.
+
+![Tuning Risk Aversion (gamma): The Market Maker Mean-Variance Pareto Frontier](assets/mm08_gamma_risk_aversion_frontier.png)
+
+### The Infinite-Horizon Upgrade: Guéant–Lehalle–Fernandez-Tapia (2013)
+One practical flaw in the original 2008 Avellaneda–Stoikov paper is the **finite horizon $(T - t)$**: near 3:59 PM ($t \to T$), the skew term $q \gamma \sigma^2 (T - t)$ shrinks to zero right when you actually want to flatten before the close! **Guéant, Lehalle, & Fernandez-Tapia (2013)** solved the exact HJB equation under hard inventory bounds $|q| \le Q_{\max}$ and derived **stationary (time-independent) asymptotic quotes**—a clean upgrade used widely in 24/7 crypto and continuous equity market-making engines where there is no hard terminal $T$.
+
+---
+
+## Inside the Math: HJB Intuition & Cross-Asset Lead-Lag
+
+### How the HJB Equation Produces Inventory Skew (Intuitive Derivation)
+You do not need to memorize a 10-page PDE proof to explain *where* Avellaneda–Stoikov comes from in a quant interview—the entire derivation hinges on one clean Bellman balance at every instant $dt$:
+
+1. **Value Function Ansatz:** Assume your expected utility of holding cash $x$, inventory $q$, at midprice $s$ with time $T - t$ left takes the exponential form:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$u(x, s, q, t) = -\exp\!\left(-\gamma x\right) \exp\!\left(-\gamma \theta(s, q, t)\right)$$
+
+</div>
+
+where $\theta(s, q, t)$ is the **certainty-equivalent value** of your current inventory $q$ (your cash equivalent if you stopped trading or continued optimally).
+2. **If you do nothing (zero fills):** Your inventory $q$ simply rides the Brownian diffusion $dS_t = \sigma\, dW_t$. By Itô's Lemma on $-\exp(-\gamma q S_T)$, the certainty-equivalent value of holding $q$ shares passively until $T$ is:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\theta^{\text{passive}}(s, q, t) = q s - \frac{1}{2} \gamma q^2 \sigma^2 (T - t)$$
+
+</div>
+
+3. **Take the marginal difference for one extra share ($\Delta q = \pm 1$):**
+   * The **Bid reservation price** is how much extra certainty-equivalent value you gain by buying 1 more share: $\theta(q + 1) - \theta(q) = s - \left(q + \frac{1}{2}\right)\gamma \sigma^2 (T - t)$.
+   * The **Ask reservation price** is how much certainty-equivalent value you give up by selling 1 share: $\theta(q) - \theta(q - 1) = s - \left(q - \frac{1}{2}\right)\gamma \sigma^2 (T - t)$.
+   * Average the two and you land **directly** on $r(s, q, t) = s - q \gamma \sigma^2 (T - t)$!
+4. **Add the Poisson Fill Optimization:** Choosing optimal bid distance $\delta^b$ to maximize fill intensity $A e^{-\kappa \delta^b}$ times the utility gain from a fill $(1 - e^{-\gamma(\delta^b + r - s)})$ yields the exact first-order condition $\frac{1}{\gamma}\ln(1 + \gamma/\kappa)$ on each side—giving the full spread $\gamma \sigma^2 (T - t) + \frac{2}{\gamma}\ln(1 + \gamma/\kappa)$.
+
+### Cross-Asset Fair Value: Why ETF Market Makers Watch Futures First
+In single-name textbooks, fair value comes only from that stock's own order book. On a live desk making markets in `SPY`, `QQQ`, or `SMH`, **your own order book is often the *slowest* signal on the screen**.
+
+Consider `SPY` (NYSE Arca / Nasdaq equities in New Jersey) vs. **`ES` E-mini S&P 500 futures** (CME in Aurora, Illinois):
+* Because `ES` futures are vastly more capital-efficient, macro news and institutional flows almost always hit `ES` **first**—then microwave links transmit that price jump from Chicago to New Jersey in `~4.0 milliseconds`.
+* If a `SPY` market maker quotes purely off `SPY`'s local order book, faster firms watching `ES` will sweep `SPY`'s stale `$0.01`-wide quotes every single time `ES` ticks up or down (`100%` toxic adverse selection!).
+* **The Real-World Fix:** Live desks compute a **Cross-Asset Fair Value** combining the local Microprice with correlated leader instruments (`ES → SPY`, `NQ → QQQ`, `BTC Perps → Spot BTC`, `NVDA/TSM → SMH`):
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$S_{\text{fair}, t} = S_{\text{micro}, t} + \sum_{k} \beta_k \left( \Delta F_{k, t} - \mathbb{E}[\Delta F_{k, t}] \right)$$
+
+</div>
+
+Whenever the leader future ticks, the quote engine immediately shifts $r_t$ and cancels vulnerable resting orders on the follower ETF *before* latency arbitrageurs can cross the spread. That single cross-asset feed is often the difference between a bleeding negative-markout book and a consistently profitable desk.
+
+---
+
+## Real-World Microstructure: Markouts, Queue Priority & Maker-Taker Fees
+
+Textbook Avellaneda–Stoikov assumes midprice is a pure martingale ($dS_t = \sigma\, dW_t$) with zero adverse selection and instantaneous fills. On live exchanges (Nasdaq, CME, Cboe), **three microstructure realities** determine whether a market-making desk prints money or bleeds out in a week.
+
+### Post-Fill Markout Curves (The #1 Metric on Every Desk)
+How do you tell if your market-making bot is earning genuine spread or getting farmed by toxic flow? You never look at fill count alone—you plot **Markout Curves**: the mark-to-market P&L of every passive fill measured at $\Delta t = 1\text{s}, 2\text{s}, 5\text{s}, 10\text{s}, 30\text{s}, 60\text{s}$ *after* execution:
+
+<div class="my-5 text-center text-base overflow-x-auto">
+
+$$\text{Markout}(\Delta t) = \text{Side} \times \left(S_{t + \Delta t} - P_{\text{fill}}\right) = \underbrace{+\frac{\text{Spread}}{2}}_{\text{Gross Capture}} - \underbrace{\text{Adverse Selection}(\Delta t)}_{\text{Post-Fill Drift Against You}}$$
+
+</div>
+
+where $\text{Side} = +1$ for a passive buy fill and $-1$ for a passive sell fill.
+
+![The Metric Every Market Maker Lives By: Post-Fill Markout Curves](assets/mm06_adverse_selection_markouts.png)
+
+In the chart above:
+* **Benign / Retail Flow (Teal):** You capture `+1.50 bps` half-spread at $t = 0$, the midprice barely drifts (`-0.30 bps`), and 60 seconds later you still keep **`+1.20 bps`**. That is why wholesale market makers (Citadel Securities, Virtu) pay retail brokers for Payment for Order Flow (PFOF)—retail flow has dramatically flatter markouts than lit-exchange institutional sweeps!
+* **Lit Exchange Mixed Flow (Gold):** After `60` seconds, adverse selection eats `1.20 bps` of your `1.50 bps` half-spread, leaving a razor-thin **`+0.30 bps`** net edge (which is where exchange maker rebates often supply 100% of net profit!).
+* **Toxic / Informed Sweep (Crimson):** An institutional algo or latency arbitrageur hits your Bid right before the price drops `4.15 bps`. Your markout plunges to **`-2.65 bps`**—every fill loses money.
+
+### FIFO Queue Priority & Back-of-Queue Adverse Selection
+On price-time priority (FIFO) exchanges, if `5,000` shares are already resting at the Best Bid (`$99.99`) and your bot joins the back of the queue, **queue position destroys your expectancy**:
+* If the market is calm and a small random 200-share market sell arrives, the **front of the queue** gets filled and earns the benign `+1.15 bps` half-spread. You get **zero fill**.
+* When do *you* (sitting at the back of the 5,000-share queue) finally get filled? **Only when a massive 6,000-share toxic sweep wipes out the entire `$99.99` bid level and crashes the stock to `$99.97`!**
+
+![FIFO Queue Priority: Why Being Last in Line Turns Market-Making Negative Expectancy](assets/mm07_queue_position_fill_prob.png)
+
+This is the fundamental reason **latency matters in market-making**:
+1. **Entering first** puts you at the front of the FIFO queue where benign fills live.
+2. **Canceling first** lets you pull your resting quote *before* an informed sweeper wipes out the level (canceling a stale order is worth far more than racing to enter a new one!).
+
+### Maker-Taker Economics & Post-Only (`ALO`) Flags
+On many US equity venues (Nasdaq, NYSE Arca) and crypto exchanges, exchanges run a **Maker-Taker fee schedule**:
+* **Takers** pay `~30 mils` (`$0.0030/share`, or `2–5 bps` in crypto) to remove liquidity.
+* **Makers** receive a **rebate** of `~20–28 mils` (`$0.0020–$0.0028/share`) every time their passive limit order gets filled!
+
+Because a market maker's net post-markout edge on a tick-constrained stock (`$0.01` spread on `SPY` or `QQQ`) is often close to `0.00` before rebates, **never accidentally cross the spread**—production market-making engines attach **Post-Only / Add-Liquidity-Only (`ALO`)** flags to every passive quote so that if the book ticks across your price mid-flight, the matching engine automatically rejects/reprices your order instead of charging you a taker fee!
+
+---
+
+## Production Architecture: Inside a Low-Latency Quote Loop
+
+Translating Avellaneda–Stoikov from a Python simulation into a live market-making system requires separating **ultra-low-latency quote maintenance** from **risk and toxicity estimation**:
+
+![Production Algorithmic Market-Making Architecture](assets/mm09_mm_system_architecture.png)
+
+Look at the four-stage pipeline in the chart above:
+1. **L3 Market Data Ingest (`ITCH` / Multicast):** Rebuilds the full Level-3 Limit Order Book in lock-free memory, computing real-time **Microprice**, multi-level **Order Flow Imbalance (OFI)**, and exact **queue-position estimates** for every resting child order.
+2. **Toxicity & Regime Filter (`VPIN` / `OFI`):** Monitors volume-synchronized order toxicity (*Easley, López de Prado, & O'Hara, 2012*) and cross-venue lead-lag moves (e.g., `ES` futures moving 2 ticks before `SPY` ETF quotes update!). If toxicity spikes, it immediately widens $\delta$ or **pulls the vulnerable side** (`cancel-all`) in microseconds.
+3. **Avellaneda–Stoikov Quote Engine:** Computes $r = S_{\text{micro}} - q \gamma \sigma^2 \tau$ and optimal Bid/Ask quotes, enforces hard inventory limits $|q| \le Q_{\max}$, and applies a **hysteresis / minimum-reprice threshold** (never cancel-and-replace a resting order for a sub-tick change—doing so throws away your precious FIFO queue priority!).
+4. **Pre-Trade Risk Gate & Exchange Gateway (`OUCH` / `FIX`):** Enforces hardware-level kill switches (max message rate, max notional inventory, fat-finger collar, runaway-loss halt), stamps `Post-Only (ALO)` flags, and streams every fill asynchronously into **TimescaleDB** for live `1s / 10s / 60s` markout attribution.
+
+---
+
+## Quick Interview Revision Checklist (8 Core Questions)
+
+1. **What are the two fundamental risks a market maker manages?**
+   * **Inventory risk** (holding directional stock while price diffuses against you) and **Adverse selection** (trading against informed counterparties who know fair value has already moved).
+2. **Write the Volume-Weighted Microprice and explain why it beats Midprice.**
+   * $S_{\text{micro}} = \frac{P_a Q_b + P_b Q_a}{Q_b + Q_a}$. Heavy bid depth tilts fair value *upward* toward the thin ask, capturing immediate queue-imbalance pressure that arithmetic midprice ignores.
+3. **In Glosten–Milgrom (1985), what is the break-even spread at a 50/50 prior?**
+   * $\text{Ask} - \text{Bid} = \alpha (V_H - V_L)$, linear in the fraction $\alpha$ of informed traders. Even risk-neutral, zero-cost market makers must quote a positive spread to offset adverse-selection losses.
+4. **Write both Avellaneda–Stoikov (2008) equations from memory.**
+   * Reservation price: $r(s, q, t) = s - q \gamma \sigma^2 (T - t)$.
+   * Optimal spread: $\delta^a + \delta^b = \gamma \sigma^2 (T - t) + \frac{2}{\gamma} \ln(1 + \gamma/\kappa)$.
+5. **Why doesn't the Avellaneda–Stoikov spread collapse to zero as risk aversion $\gamma \to 0$?**
+   * Because $\lim_{\gamma \to 0} \frac{2}{\gamma}\ln(1 + \gamma/\kappa) = \frac{2}{\kappa} > 0$—even a risk-neutral market maker charges a positive markup to optimize spread × exponential fill intensity $A e^{-\kappa \delta}$.
+6. **What is a Markout Curve, and how does it diagnose toxic flow?**
+   * $\text{Markout}(\Delta t) = \text{Side} \times (S_{t+\Delta t} - P_{\text{fill}})$. Flat positive markout = benign flow (you keep the spread); sharply dropping negative markout = toxic adverse selection (your quotes are stale or you're getting picked off).
+7. **Why does being at the back of a FIFO queue have negative expected value?**
+   * Front-of-queue orders capture benign noise fills; back-of-queue orders *only* get filled when a large informed sweep wipes out the entire price level and moves the market through you.
+8. **Why do real market makers avoid canceling/replacing resting orders on tiny fair-value wiggles?**
+   * Modifying price or increasing size sends your order to the **back of the FIFO queue**, sacrificing valuable time priority (note: *decreasing* order size on most exchanges preserves queue priority!).
+
+---
+
+## References
+
+* Avellaneda, M., & Stoikov, S. (2008). High-frequency trading in a limit order book. *Quantitative Finance*, 8(3), 217–224. https://doi.org/10.1080/14697680701381228
+* Cartea, Á., Jaimungal, S., & Penalva, J. (2015). *Algorithmic and high-frequency trading*. Cambridge University Press. https://doi.org/10.1017/CBO9781107707221
+* Cont, R., Kukanov, A., & Stoikov, S. (2014). The price impact of order book events. *Journal of Financial Econometrics*, 12(1), 47–88. https://doi.org/10.1093/jjfinec/nbt003
+* Easley, D., López de Prado, M. M., & O'Hara, M. (2012). Flow toxicity and liquidity in a high-frequency world. *The Review of Financial Studies*, 25(5), 1457–1493. https://doi.org/10.1093/rfs/hhs053
+* Glosten, L. R., & Milgrom, P. R. (1985). Bid, ask and transaction prices in a specialist market with heterogeneously informed traders. *Journal of Financial Economics*, 14(1), 71–100. https://doi.org/10.1016/0304-405X(85)90044-3
+* Guéant, O., Lehalle, C.-A., & Fernandez-Tapia, J. (2013). Dealing with the inventory risk: A solution to the market making problem. *Mathematics and Financial Economics*, 7(4), 477–507. https://doi.org/10.1007/s11579-012-0087-0
+* Ho, T., & Stoll, H. R. (1981). Optimal dealer pricing under transactions and return uncertainty. *Journal of Financial Economics*, 9(1), 47–73. https://doi.org/10.1016/0304-405X(81)90020-9
+* Stoikov, S. (2018). The micro-price: A high-frequency estimator of future prices. *Quantitative Finance*, 18(12), 1959–1966. https://doi.org/10.1080/14697688.2018.1489140
+
+---
+
+<Callout variant="note">
+**Methodology & Disclosures:** All Avellaneda–Stoikov, Guéant–Lehalle, and Glosten–Milgrom benchmarks are generated via controlled Monte Carlo simulations (`1,000` trading sessions, common random numbers across strategies for exact variance comparisons) and stylized microstructure markout / queue-priority curves designed to illustrate theoretical mechanics. Live exchange market-making involves venue-specific matching rules, co-location latency, tick-size constraints, and regulatory capital obligations not captured in idealized models. Provided strictly for quantitative research and educational purposes.
+</Callout>

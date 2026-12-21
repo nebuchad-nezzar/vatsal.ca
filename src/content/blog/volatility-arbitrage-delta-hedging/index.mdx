@@ -4,7 +4,7 @@ description: 'Options are not bets on direction—they are inventory priced in v
 date: 2026-12-19
 tags: ['Quant', 'Volatility Arbitrage', 'Delta Hedging', 'Options', 'SPY', 'QQQ', 'Risk Engine']
 image: 'assets/banner.jpg'
-authors: ['enscribe']
+authors: ['vatsal']
 ---
 
 import Callout from '@/components/Callout.astro'
@@ -134,7 +134,7 @@ At `VIX = 20%`, the market is pricing a **`±1.26%`** daily move in `SPY`. Every
 
 ![Gamma-Theta P&L Mechanics: Short vs. Long Volatility Convexity](assets/va03_gamma_theta_pnl_mechanics.png)
 
-Look at the left panel of Figure 1 (`va03_gamma_theta_pnl_mechanics.png`). The dashed gold horizontal line is daily Theta decay (`+$0.16/share` on a 30-day ATM straddle at `20%` IV); the red parabola is the realized Gamma loss $-\frac{1}{2}\Gamma(\Delta S)^2$. Inside the `±1.26%` breakeven band, the short-vol book collects positive carry. Outside it, losses accelerate quadratically. The right panel shows the exact cumulative path of a single 21-day ATM straddle where implied vol (`22%`) exceeded realized vol (`16%`): steady Theta accretion cleanly outpaces discrete Gamma hits.
+Look at the left panel of Figure 1. The dashed gold horizontal line is daily Theta decay (`+$0.16/share` on a 30-day ATM straddle at `20%` IV); the red parabola is the realized Gamma loss $-\frac{1}{2}\Gamma(\Delta S)^2$. Inside the `±1.26%` breakeven band, the short-vol book collects positive carry. Outside it, losses accelerate quadratically. The right panel shows the exact cumulative path of a single 21-day ATM straddle where implied vol (`22%`) exceeded realized vol (`16%`): steady Theta accretion cleanly outpaces discrete Gamma hits.
 
 ---
 
@@ -165,10 +165,10 @@ The causality is strict: at date $t$, the implied volatility *tradable on day $t
 
 ![VRP Distribution, Negative Skew & Crash Left Tails (2018–2026)](assets/va02_vrp_distribution_skew.png)
 
-Three institutional findings jump immediately off Figures 2 and 3 (`va01` and `va02`):
+Three institutional findings jump immediately off Figures 2 and 3:
 
 1. **The VRP is structurally wider and cleaner in `SPY` than in `QQQ`.** Many traders assume that because `QQQ` has higher implied volatility (`24.05%` vs. `19.62%`), it must offer richer option-selling carry. The data refutes that assumption completely. `SPY` delivers **`+3.36` vol points** of average VRP with an **`80.5%`** positive hit rate, compared to `QQQ`'s **`+2.49` vol points** and **`73.8%`** hit rate. Why? Because `SPY` is the primary institutional portfolio-hedging vehicle for global pensions, insurers, and multi-asset allocators—generating relentless structural demand for out-of-the-money puts—while `QQQ` has far heavier **upside call speculation** and single-sector concentration risk (mega-cap AI/semiconductors), which drives genuine realized gap volatility in *both* directions.
-2. **The distribution is aggressively left-skewed (`-3.60` on `SPY`, `-2.85` on `QQQ`).** Look at the histograms in `va02_vrp_distribution_skew.png`: the modal VRP sits comfortably between `+3` and `+6` vol points, creating the illusion of an effortless income stream for months at a time. Then a regime shock hits—March 2020, April 2025, or an abrupt liquidity air pocket—and the VRP plunges to **`-30` to `-66` vol points** in days.
+2. **The distribution is aggressively left-skewed (`-3.60` on `SPY`, `-2.85` on `QQQ`).** Look at the histograms in the chart above: the modal VRP sits comfortably between `+3` and `+6` vol points, creating the illusion of an effortless income stream for months at a time. Then a regime shock hits—March 2020, April 2025, or an abrupt liquidity air pocket—and the VRP plunges to **`-30` to `-66` vol points** in days.
 3. **Why Carr & Wu (2009) call this compensation for *variance risk*, not free arbitrage.** In equilibrium asset pricing (*Carr & Wu, 2009*; *Bollerslev, Tauchen, & Zhou, 2009*), the VRP is negative covariance with the stochastic discount factor: short-volatility strategies lose money *precisely* when aggregate wealth collapses, credit spreads blow out, and marginal utility of capital is highest. You are not exploiting a behavioral mistake—you are selling **macroeconomic crash insurance**.
 
 ---
@@ -189,7 +189,7 @@ If $\text{Net Relative Richness}_t > 0$, shorting `QQQ` vol against long `SPY` v
 
 ![Cross-Index Relative-Value Vol Arb: VXN − VIX vs. Realized Spread](assets/va06_qqq_vs_spy_rv_spread.png)
 
-Look at Figure 4 (`va06_qqq_vs_spy_rv_spread.png`):
+Look at Figure 4:
 * **Average Implied Spread (`VXN − VIX`):** **`+4.43` vol points**
 * **Average Realized Spread (`RV_QQQ − RV_SPY`):** **`+5.31` vol points**
 * **Average Net Relative Richness (`VRP_QQQ − VRP_SPY`):** **`-0.87` vol points**
@@ -264,7 +264,7 @@ where the dimensionless **Leland Number** $\text{Le} = \sqrt{\frac{2}{\pi}} \fra
 
 ![Leland (1985) Modified Volatility Surface Across Rebalancing Intervals](assets/va10_leland_adjusted_vol.png)
 
-Figure 6 (`va10_leland_adjusted_vol.png`) illustrates why **high-frequency mechanical delta hedging kills short-vol desks**:
+Figure 6 illustrates why **high-frequency mechanical delta hedging kills short-vol desks**:
 * At realistic institutional ETF/futures slippage of `3`–`5` bps per hedge (`k = 0.0003`–`0.0005`), **daily rebalancing** (`Δt = 1 day`) barely dents your effective implied volatility (~`0.3`–`0.5` vol points of cost drag).
 * Push rebalancing frequency down to **every 15 minutes** (`Δt = 1/26 day`), and the Leland drag explodes—eating **`2.0` to `4.5+` vol points** of your implied volatility edge, completely wiping out the entire `SPY` (`+3.36` pts) and `QQQ` (`+2.49` pts) Variance Risk Premium!
 
@@ -313,7 +313,7 @@ I tested **five distinct delta-hedging architectures**:
 
 ![Cumulative Equity Curves & Drawdowns: Rolling 21D Short Straddles (2018–2026)](assets/va07_short_straddle_backtest.png)
 
-Figures 7 and 8 (`va04` and `va07`) make four things clear:
+Figures 7 and 8 make four things clear:
 1. **Unhedged short volatility on `QQQ` is a widowmaker.** Without dynamic delta hedging, selling ATM `QQQ` straddles from `2018` to `2026` produced a **`+0.07%` CAGR** (essentially zero return over nine years!), a **`0.08` Sharpe ratio**, and a catastrophic **`-41.70%` drawdown**. Why? Because `QQQ` exhibits fierce directional momentum trends (both upside AI melt-ups and downside rate/liquidity selloffs) that overwhelm option premium whenever directional delta is left unhedged.
 2. **Delta hedging transforms the risk-adjusted profile by `3×` to `15×`.** Moving from unhedged to daily or `±0.08Δ`-band hedging lifts `SPY`'s Sharpe ratio from **`0.45` to `1.31`** (and halves max drawdown from `-28.1%` to `-13.6%`), while lifting `QQQ`'s Sharpe ratio from **`0.08` to `1.19`** (and slashing max drawdown from `-41.7%` to `-12.8%`).
 3. **Delta-Band (`±0.08Δ`) captures `98%` of Daily Sharpe with lower turnover.** Notice that `±0.08Δ` achieves virtually identical Sharpe (`1.29` vs. `1.31` on `SPY`; `1.17` vs. `1.19` on `QQQ`) while cutting annual hedge turnover by ~`8%`—and in live intraday markets where spreads widen around macro releases, threshold-based banding saves far more in real execution slippage than a fixed-clock close-of-day simulation even captures.
@@ -339,7 +339,7 @@ I tested a zero-lookahead **Term-Structure Regime Gate**:
 | **`QQQ` — Always-On Short Vol** | `+6.82%` | `5.67%` | `1.19` | `-12.89%` | *Baseline* |
 | **`QQQ` — `VIX9D / VIX ≤ 1.05` Gated** | **`+6.72%`** | **`4.32%`** | **`1.53`** | **`-5.91%`** | **`-54.2%` smaller DD** |
 
-Look at Figure 9 (`va08_vrp_regime_filter_backtest.png`) and the table above:
+Look at Figure 9 and the table above:
 * By stepping aside solely during acute front-end backwardation (`VIX9D / VIX > 1.05`), **`SPY` Sharpe jumps from `1.31` to `1.61`** while **Max Drawdown is cut in half (`-13.61%` → `-6.53%`)**, sacrificing just `51` bps of annualized return!
 * On **`QQQ`**, the improvement is even cleaner: **`QQQ` Sharpe climbs from `1.19` to `1.53`** while **Max Drawdown drops `-54.2%` (`-12.89%` → `-5.91%`)**, sacrificing only `10` bps of annualized return!
 
@@ -419,7 +419,7 @@ A volatility-arbitrage model that works in a Jupyter notebook can still lose mil
 
 ![Production Systems Architecture: Async Python + TimescaleDB Delta-Hedging Engine](assets/va09_vol_arb_architecture_diagram.png)
 
-Figure 10 (`va09_vol_arb_architecture_diagram.png`) maps out a battle-tested four-stage production architecture built in **Async Python (`asyncio`) + TimescaleDB + IBKR**:
+Figure 10 maps out a battle-tested four-stage production architecture built in **Async Python (`asyncio`) + TimescaleDB + IBKR**:
 
 ### Stage 1: Non-Blocking Live Ingest & Stale-Quote Filtering
 * **The Failure Mode:** Options chains for `SPY` and `QQQ` generate tens of thousands of OPRA quote updates per second during the 9:30 AM ET open and 3:55 PM ET close. If a naive synchronous script blocks on database writes or calculates portfolio $\Delta$ when one option leg has a stale bid/ask from 4 seconds ago while `SPY` just moved 30 bps, the engine hallucinates a **phantom delta imbalance** and fires a destructive hedge order into the worst possible liquidity.

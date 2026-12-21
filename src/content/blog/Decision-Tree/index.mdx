@@ -4,7 +4,7 @@ description: 'Trees dominate tabular alpha—until an asset breaks out to a new 
 date: 2024-07-24
 tags: ['Quant', 'Machine Learning', 'Decision Trees', 'Random Forest', 'XGBoost', 'LightGBM', 'CatBoost']
 image: 'assets/banner.jpg'
-authors: ['enscribe']
+authors: ['vatsal']
 ---
 
 import Callout from '@/components/Callout.astro'
@@ -92,7 +92,7 @@ I tested this directly on **`2018–2026` `QQQ` data**, predicting forward 5-day
 | **Shallow Tree (`max_depth = 2`)** | `+0.037` | **`+0.044`** | **`2.751%`** | Captures macro vol/momentum regime cleanly |
 | **Deep Tree (`max_depth = 12`)** | **`+0.813`** | **`-0.783`** | **`3.756%`** | Pure noise memorization—worse than predicting zero! |
 
-Look at Figure 2 (`dt02_overfitting_bias_variance.png`): pushing `max_depth` from `2` to `12` inflates In-Sample $R^2$ from `0.037` to a seductive **`0.813`**—while Out-of-Sample $R^2$ collapses to **`-0.783`**! On financial time series, a single deep decision tree is practically unusable in production. To fix it, machine learning splits into two complementary ensemble philosophies: **Bagging (Variance Reduction)** and **Boosting (Bias Reduction)**.
+Look at Figure 2: pushing `max_depth` from `2` to `12` inflates In-Sample $R^2$ from `0.037` to a seductive **`0.813`**—while Out-of-Sample $R^2$ collapses to **`-0.783`**! On financial time series, a single deep decision tree is practically unusable in production. To fix it, machine learning splits into two complementary ensemble philosophies: **Bagging (Variance Reduction)** and **Boosting (Bias Reduction)**.
 
 ---
 
@@ -121,7 +121,7 @@ That equation is the entire mathematical justification for **Random Forests** (*
 
 ![Bagging & Random Forest Variance Reduction on QQQ](assets/dt03_bagging_variance_reduction.png)
 
-On the `QQQ` 5-day return dataset (`dt03_bagging_variance_reduction.png`), moving from a single deep tree (`OOS RMSE = 3.031%`) to a 100-tree Random Forest (`max_features = 3`) drives OOS RMSE down to **`2.758%`**—a **`-9.0%` error reduction** purely from decorrelated variance collapse.
+On the `QQQ` 5-day return dataset, moving from a single deep tree (`OOS RMSE = 3.031%`) to a 100-tree Random Forest (`max_features = 3`) drives OOS RMSE down to **`2.758%`**—a **`-9.0%` error reduction** purely from decorrelated variance collapse.
 
 <Callout variant="tip">
 **Quant Finance Caveat (López de Prado, 2018):** Standard i.i.d. bootstrapping breaks on overlapping financial labels (e.g., 5-day forward returns sampled daily share 4 out of 5 days of identical price movement). Because overlapping rows carry redundant information, standard `max_samples = 1.0` produces highly correlated trees ($\rho$ stays stubbornly high). Institutional desks fix this by setting `max_samples` equal to the **average label uniqueness** $\bar{u}$ (e.g., `0.20` for 5-day overlapping returns) or using **Sequential Bootstrapping**.
@@ -186,7 +186,7 @@ Four properties explain why this closed-form derivation took over quantitative M
 
 ![Gradient Boosted Decision Trees: Sequential Fitting to Pseudo-Residuals](assets/dt04_gbdt_second_order_boosting.png)
 
-Look at Figure 4 (`dt04_gbdt_second_order_boosting.png`): at round `M = 1`, a single shallow tree (`max_depth = 2`) has massive bias (`RMSE = 0.77`); by `M = 12`, sequential trees fitted to the shrinking red pseudo-residuals carve out the non-linear curvature (`RMSE = 0.30`); by `M = 60`, the additive ensemble recovers the underlying signal cleanly (`RMSE = 0.13`) without overfitting the observation noise.
+Look at Figure 4: at round `M = 1`, a single shallow tree (`max_depth = 2`) has massive bias (`RMSE = 0.77`); by `M = 12`, sequential trees fitted to the shrinking red pseudo-residuals carve out the non-linear curvature (`RMSE = 0.30`); by `M = 60`, the additive ensemble recovers the underlying signal cleanly (`RMSE = 0.13`) without overfitting the observation noise.
 
 ---
 
@@ -241,7 +241,7 @@ Here is that exact failure playing out on **`QQQ`**:
 | **Naive Raw-Price Random Forest** | `$411.50` | `$759.66` | **`$408.62` (Flat-Lined!)** | **`$181.04`** | *Baseline Failure* |
 | **Stationary Log-Return Random Forest** | *Stationary* | `$759.66` | Tracks `$759+` cleanly | **`$7.01`** | **`-96.1%` RMSE** |
 
-Look at Figure 6 (`dt06_extrapolation_failure_qqq.png`). The top panel is the most important visual in applied financial ML: the instant `QQQ` crosses `$411.50` in January 2024, the raw-price Random Forest hits a **hard horizontal brick wall at `$408.62`** and stays completely flat for three full years (`OOS RMSE = $181.04`)! The bottom panel proves the fix: once targets and features are transformed into **stationary support**, the exact same tree architecture tracks the entire `$411 → $759` breakout with **`$7.01` OOS RMSE** (`96.1%` error reduction).
+Look at Figure 6. The top panel is the most important visual in applied financial ML: the instant `QQQ` crosses `$411.50` in January 2024, the raw-price Random Forest hits a **hard horizontal brick wall at `$408.62`** and stays completely flat for three full years (`OOS RMSE = $181.04`)! The bottom panel proves the fix: once targets and features are transformed into **stationary support**, the exact same tree architecture tracks the entire `$411 → $759` breakout with **`$7.01` OOS RMSE** (`96.1%` error reduction).
 
 ### The Four Institutional Fixes for Tree Stationarity
 1. **Target Differencing / Log-Returns:** Never predict $P_{t+h}$; predict $\ln(P_{t+h} / P_t)$, volatility-normalized returns $r_{t+h} / \hat{\sigma}_t$, or **cross-sectional percentile ranks** $\in [0, 1]$ across a universe of 500 stocks.
@@ -262,7 +262,7 @@ Here is what happens on the `QQQ` dataset when I inject a pure synthetic Gaussia
 
 ![Feature Importance Trap: In-Sample MDI vs. Out-of-Sample Permutation Importance (MDA)](assets/dt07_feature_importance_mdi_vs_mda.png)
 
-Look at Figure 7 (`dt07_feature_importance_mdi_vs_mda.png`):
+Look at Figure 7:
 * **In-Sample MDI (Left):** Assigns `Noise_HighCard` a massive false importance bar—ranking pure Gaussian noise right alongside real volatility and momentum signals!
 * **Out-of-Sample MDA (Right):** Immediately exposes `Noise_HighCard` as **zero / negative importance** (shuffling it actually *improves* OOS accuracy by removing overfitting!), while cleanly isolating the genuine out-of-sample drivers (`VXN_Level`, `RV_20D`, `VIX9D_VIX`, `Ret_20D`).
 
