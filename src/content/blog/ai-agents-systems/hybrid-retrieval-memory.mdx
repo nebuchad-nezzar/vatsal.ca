@@ -45,7 +45,9 @@ Production search engines solved the lexical-vs-semantic trade-off years ago by 
 * **Stage 1 (High Recall, Millisecond Speed):** Run **BM25 (sparse lexical search)** and **Dense Vector Search (HNSW)** in parallel, merge their ranked lists with **Reciprocal Rank Fusion (RRF)**, and pull the top `50`–`100` candidates.
 * **Stage 2 (High Precision, Deep Interaction):** Pass only those top `50` candidates through a **Cross-Encoder Reranker** (or **ColBERT**) to select the final top `5` chunks, then filter them through an **Abstention Gate** before a single token enters the LLM's prompt.
 
+<div class="archify-embed">
 <iframe src="/diagrams/hybrid-retrieval-pipeline.html?theme=dark&embed=1" title="Hybrid Retrieval & Reranking Pipeline" style="width: 100%; aspect-ratio: 1435 / 530; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
 
 <p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/hybrid-retrieval-pipeline.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
 
@@ -184,7 +186,9 @@ Because **append-only vector memory never forgets a superseded fact**. Every tim
 
 Modern memory managers like **Mem0** (Chhikara et al., 2025) solve this with an explicit **Extract → Search → Reconcile** write pipeline:
 
+<div class="archify-embed">
 <iframe src="/diagrams/memgpt-paging.html?theme=dark&embed=1" title="OS-Style Agent Memory Paging & Conflict Resolution" style="width: 100%; aspect-ratio: 920 / 760; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
 
 <p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/memgpt-paging.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
 

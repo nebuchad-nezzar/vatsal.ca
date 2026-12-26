@@ -177,3 +177,23 @@
 .small {
   @apply text-xs leading-5 [&_code]:text-[10px] [&_img,video,figure,details,blockquote,.katex-display,.expressive-code]:my-4 [&_li,ol]:mt-0 [&_p]:my-2 [&_ul]:my-0;
 }
+
+/* Responsive Archify diagram embeds: full-width on desktop, horizontally swipeable at legible scale on mobile */
+.archify-embed {
+  width: 100%;
+  margin-block: 1.5rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid #2c2925;
+  border-radius: 12px;
+  background: #121110;
+}
+
+.archify-embed iframe {
+  width: 100%;
+  min-width: 680px;
+  border: 0 !important;
+  border-radius: 0 !important;
+  display: block;
+}

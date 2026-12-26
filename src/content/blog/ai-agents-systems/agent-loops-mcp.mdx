@@ -86,7 +86,9 @@ Instead of forcing the model to communicate through dozens of narrow JSON tool c
 
 Why is CodeAct such a massive leap over raw ReAct? Because LLMs have trained on billions of lines of Python, and **code natively gives the agent `for` loops, `if/else` branching, list comprehensions, regexes, data frames, and variable state**—without burning a single extra LLM round-trip!
 
+<div class="archify-embed">
 <iframe src="/diagrams/react-vs-codeact.html?theme=dark&embed=1" title="ReAct Multi-Turn JSON vs. CodeAct Single-Turn Execution" style="width: 100%; aspect-ratio: 920 / 760; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
 
 <p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/react-vs-codeact.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
 
@@ -212,7 +214,9 @@ MCP cleanly separates capabilities into three distinct primitives based on **who
 | **Resources** | Application-controlled | Read-only structured data identified by URIs (`postgres://db/schema`, `file:///repo/README.md`) | Attaching live schema or log snapshots into context |
 | **Prompts** | User-controlled | Reusable, parameterized prompt templates exposed as slash commands or workflows | `/review-pr`, `/diagnose-incident` |
 
+<div class="archify-embed">
 <iframe src="/diagrams/agent-harness-mcp.html?theme=dark&embed=1" title="Raw Agent Harness & MCP Tool Architecture" style="width: 100%; aspect-ratio: 1195 / 558; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
 
 <p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/agent-harness-mcp.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
 

@@ -51,7 +51,9 @@ In practice, production AI systems sit along a clean three-step spectrum of auto
 
 The trap is reaching for an autonomous agent when a deterministic workflow would solve 95% of the task with 10× higher reliability and 5× lower cost. Autonomy is not free: every extra open-ended turn introduces latency, multiplies token spend, and compounds error rates.
 
+<div class="archify-embed">
 <iframe src="/diagrams/compound-ai.html?theme=dark&embed=1" title="Compound AI System Architecture" style="width: 100%; aspect-ratio: 1150 / 550; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
 
 <p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/compound-ai.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
 
@@ -292,7 +294,9 @@ Because prefix matching works strictly from **token 0 forward**, the cache is **
 * If token `#15` changes (for example, `Current time: 14:02:01` becomes `Current time: 14:02:09`, or a Python dict serializes JSON tool definitions in non-deterministic key order), the hash mismatches at block 0.
 * Every single block *after* token `#15`—all 8,000 tokens of system instructions, few-shot examples, tool schemas, and prior turns—becomes **100% uncacheable**.
 
+<div class="archify-embed">
 <iframe src="/diagrams/kv-cache-lifecycle.html?theme=dark&embed=1" title="LLM Inference: Prefill, KV-Cache Hit vs. Cache Invalidation" style="width: 100%; aspect-ratio: 920 / 760; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
 
 <p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/kv-cache-lifecycle.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
 

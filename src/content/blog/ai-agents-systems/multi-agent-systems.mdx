@@ -196,7 +196,9 @@ Production multi-agent coding harnesses solve this cleanly with **Git Worktrees*
 * Worker A edits, compiles, and runs unit tests inside `../wt-worker-1`; Worker B works independently inside `../wt-worker-2`; Researcher C runs inside a **Read-Only Sandbox** with zero write credentials.
 * When all workers finish, a **Deterministic Merge & Verifier** stage merges the clean branches, runs the full integration test suite, and removes the temporary worktrees (`git worktree remove`).
 
+<div class="archify-embed">
 <iframe src="/diagrams/multi-agent-topologies.html?theme=dark&embed=1" title="Production Orchestrator-Worker Multi-Agent Architecture" style="width: 100%; aspect-ratio: 990 / 560; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
 
 <p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/multi-agent-topologies.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
 
@@ -216,7 +218,9 @@ Look closely at what happens at the exact moment one agent hands off work to ano
 * **Pass-by-Value (Free-Text Chat — Anti-Pattern):** The Research Agent writes a 3-paragraph essay summarizing what it found and pastes it into the Coordinator's chat, which re-summarizes it for the Coder Agent. Exact file paths, line numbers, and error codes get blurred or dropped at every hop.
 * **Pass-by-Reference (Typed Artifacts — Production Standard):** The Research Agent writes a strict, schema-validated JSON artifact (`Artifact #42`) to the Artifact Store containing exact `file_path`, `line_start`, `line_end`, `raw_stack_trace`, and `repro_command`. The Coordinator passes only the lightweight reference `ref=Artifact #42` to the Coder Agent, which reads the exact, lossless ground truth directly!
 
+<div class="archify-embed">
 <iframe src="/diagrams/a2a-handoff.html?theme=dark&embed=1" title="Lossy Chat Handoff vs. Typed Artifact Handoff (A2A)" style="width: 100%; aspect-ratio: 920 / 760; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
 
 <p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/a2a-handoff.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
 
