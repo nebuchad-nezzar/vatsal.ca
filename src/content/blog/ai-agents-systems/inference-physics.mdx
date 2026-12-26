@@ -1,0 +1,544 @@
+---
+title: 'Inference Physics, Compound AI & Context Rot'
+description: 'Most AI agents fail before they ever call a tool—because builders treat LLMs like magic functions instead of autoregressive inference engines.'
+date: 2026-12-25
+order: 1
+listInBlog: true
+tags: ['AI-Agents', 'LLM-Systems', 'Inference', 'Context-Engineering']
+image: 'assets/banner.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+A startup ships an autonomous engineering assistant on a Friday afternoon. In the 3-turn demo on the founder's laptop, it looks like magic: it reads a GitHub issue, inspects two source files, writes a clean patch, and opens a pull request in twelve seconds.
+
+By Monday morning, the team wakes up to two brutal surprises. First, their API bill over a quiet weekend crossed **\$48,000**—nearly six times their forecast. Second, past Turn 12 of any real debugging session, the agent starts ignoring its own system instructions, calling deprecated tools that do not exist, and confidently hallucinating file paths that were literally printed two minutes earlier.
+
+Nobody pushed a broken model weight. The prompt wording looked spotless.
+
+When the engineers pull the raw inference traces, the root cause turns out to be painfully mundane—and completely invisible if you only think in terms of prompts. On line 4 of the system prompt, someone had written:
+
+```python
+system_prompt = f"Current UTC time: {datetime.utcnow().isoformat()}\n\n{BASE_INSTRUCTIONS}"
+```
+
+Because that single timestamp changed on every single turn of the agent loop, it mutated byte 20 of the prompt, **invalidating 100% of the GPU's Prefix KV-Cache on every turn**. The server had to re-read and recompute `20,000+` tokens of static instructions and tool schemas from scratch on Turn 1, Turn 2, Turn 3, all the way to Turn 20. Meanwhile, every raw shell output and stack trace was being appended verbatim into the conversation history—quietly triggering **Context Rot**, where the model's attention mechanism drowned in irrelevant logs long before it ever hit the advertised `128K` token limit.
+
+This is the first and most important lesson of engineering production AI agents: **an LLM is not a stateless, magical oracle.** It is a physical autoregressive inference engine bound by matrix-multiply compute limits, GPU memory bandwidth, prefix-cache hashing, and finite attention capacity.
+
+In this first post of my **AI Agents & Systems** series, I break down the underlying physics you must understand *before* you ever wrap a tool-calling loop around a language model: **why Compound AI Systems beat monolithic prompts**, **how Prefill and Decode actually run on GPU hardware**, **why KV-Cache prefix stability is the biggest hidden lever in agent latency and cost**, **how decoding and test-time compute trade time for accuracy**, and **why Context Rot silently destroys long-horizon agents**.
+
+---
+
+## From Monolithic Models to Compound AI Systems
+
+For the first few years of modern LLMs, the default mental model was simple: take one giant model, stuff a clever prompt into it, and ask it to solve the entire problem in a single forward pass. When accuracy fell short, the answer was always the same—wait six months for a bigger frontier model with more parameters.
+
+In production engineering, that monolithic approach hits a hard ceiling almost immediately. A single frozen model cannot query your live Postgres database, cannot verify whether the code it just wrote actually compiles, cannot enforce hard authorization rules, and cannot remember a user's workspace state from last Tuesday.
+
+As Zaharia et al. (2024) argued in *The Shift from Models to Compound AI Systems*, state-of-the-art AI performance increasingly comes from **system design**, not just bigger weights. A **Compound AI System** treats the LLM as just *one component* inside a broader software architecture—surrounded by deterministic routers, retrieval engines, code sandboxes, schema validators, caches, and evaluation tracers.
+
+### The Spectrum: Prompt → Workflow → Autonomous Agent
+
+Before writing a single line of agent code, you have to answer a question most builders skip: **does this problem actually need an autonomous agent?**
+
+In practice, production AI systems sit along a clean three-step spectrum of autonomy:
+
+1. **Single-Call Prompting:** One input, one model call, one output (e.g., summarizing a support ticket or classifying an email's intent). Latency is predictable, failure modes are easy to unit-test, and cost is bounded.
+2. **Deterministic Workflows (Chained Compound Systems):** Fixed code controls the execution graph; the LLM only fills in specific reasoning or generation nodes. For example: *Step 1 (deterministic): fetch customer record from SQL → Step 2 (LLM): draft reply → Step 3 (deterministic): validate JSON schema and PII rules → Step 4 (deterministic): send*. The control flow is 100% predictable.
+3. **Autonomous Agents:** The LLM itself sits *inside the control loop* (`observe → reason → choose tool → inspect result → repeat`) and decides how many steps to take, which tools to call, and when the job is done.
+
+The trap is reaching for an autonomous agent when a deterministic workflow would solve 95% of the task with 10× higher reliability and 5× lower cost. Autonomy is not free: every extra open-ended turn introduces latency, multiplies token spend, and compounds error rates.
+
+<iframe src="/diagrams/compound-ai.html?theme=dark&embed=1" title="Compound AI System Architecture" style="width: 100%; aspect-ratio: 1150 / 550; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+
+<p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/compound-ai.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
+
+Look closely at the boundary split in the architecture above. Notice how a well-engineered AI system draws a bright wall between two completely different worlds:
+* **The Deterministic Control Plane:** Input guardrails, authentication, loop-depth budgets, retry logic, and grammar-constrained schema verifiers. These components are ordinary, testable software. They never hallucinate.
+* **The Stochastic Inference Runtime:** The LLM engine and its Prefix KV-Cache. Its job is strictly what traditional code cannot do—interpreting messy human intent, synthesizing unstructured information, and proposing structured next steps.
+
+When an agent blows up in production, it is almost always because a builder let the stochastic inference runtime take over responsibilities (like access control, loop termination, or schema safety) that belonged in the deterministic control plane.
+
+| Architecture Pattern | **Who Owns Control Flow?** | **Latency & Cost Predictability** | **Failure Surface** | **Best Engineering Fit** |
+| :--- | :---: | :---: | :---: | :--- |
+| **Monolithic Prompt** | Single static call | Very High | Hallucination, stale knowledge | Classification, extraction, summarization |
+| **Compound Workflow** | Deterministic code graph | High | Step mis-specification | Document pipelines, RAG Q&A, structured triage |
+| **Autonomous Agent** | LLM inside bounded loop | Low–Medium | Loops, context rot, tool misuse | Open-ended debugging, research, multi-step coding |
+
+---
+
+## Inside the Engine: Prefill vs. Decode Physics
+
+To understand why an agent suddenly feels sluggish at Turn 10—or why one prompt layout costs five times more than another—you need a clean mental model of what happens on the GPU during a single LLM API call.
+
+Every single time your agent sends a prompt to a Transformer and gets tokens back, the GPU runs **two completely different physical workloads** back-to-back: **Prefill** and **Decode**. They have opposite bottlenecks, opposite latency profiles, and opposite scaling laws.
+
+### Phase 1: Prefill (Reading the Prompt — Compute-Bound)
+
+Imagine handing a 40-page dossier to an analyst and asking them to read the whole thing before saying their first word. That is **Prefill**.
+
+During Prefill, the GPU already has *all* $N$ tokens of your prompt in hand (system instructions, tool schemas, conversation history, retrieved documents, and the latest user query). Because every input token is known simultaneously, the GPU processes all $N$ tokens **in parallel** as massive dense matrix multiplications (`GEMM` operations).
+
+* **What it produces:** The GPU computes the **Key ($K$) and Value ($V$) projection tensors** for every token at every Transformer layer, stores them in GPU High-Bandwidth Memory (HBM), and emits the **very first output token**.
+* **What metric you feel:** **Time-to-First-Token (TTFT)**.
+* **What limits its speed:** Raw GPU arithmetic throughput (**FLOPS**). Prefill is **compute-bound**. Worse, while the feed-forward layers scale linearly with prompt length $O(N)$, self-attention compares every token against every preceding token, which scales **quadratically $O(N^2)$**. Double the prompt length at long contexts, and attention compute jumps `4×`.
+
+### Phase 2: Decode (Writing the Answer — Memory-Bandwidth-Bound)
+
+Once the first token appears, the physics flips completely. Now the analyst has to write the answer **one word at a time**, and cannot write word `#51` until word `#50` is finished. That is **Decode**.
+
+Because autoregressive generation is strictly sequential, the GPU can only process **one new token per forward pass** for a given request. Look at how wildly inefficient that is for a modern GPU:
+* To generate a single token from a `70B`-parameter FP8 model, the GPU must stream **~70 GB of model weights** plus the **entire accumulated KV-Cache** out of HBM memory into the compute cores, multiply by a tiny 1-token vector, emit 1 token, and immediately throw those loaded weights away—then stream all `70+ GB` again for the next token!
+* **What metric you feel:** **Inter-Token Latency (ITL)**—the steady streaming speed (e.g., `30 ms/token` ≈ `33 tokens/sec`).
+* **What limits its speed:** GPU memory bandwidth (**TB/s**), *not* FLOPS. During decode, over `95%` of the GPU's tensor cores sit completely idle waiting for bytes to travel across the HBM memory bus. Decode is **memory-bandwidth-bound**.
+
+### Quantifying the Two Walls on Real Hardware
+
+To make this concrete, I modeled a **`70B`-parameter FP8 model** (Grouped-Query Attention with 8 KV heads, 80 layers, `~160 KB` of KV-cache per token) running on an H100-class accelerator (`450 TFLOPS` effective FP8 compute, `2.6 TB/s` effective HBM bandwidth) as prompt length scales from `1K` to `128K` tokens:
+
+![LLM Inference Physics (70B FP8 Model): Prefill Compute Wall vs. Decode Memory-Bandwidth Wall](assets/ai01_prefill_vs_decode_physics.png)
+
+| Prompt Length | **Cold Prefill TTFT** | **Decode ITL (ms/tok)** | **KV-Cache VRAM (1 Request)** | Engineering Takeaway |
+| :---: | :---: | :---: | :---: | :--- |
+| **`4K` tokens** | `1.39 s` | `28.7 ms` (`35 tok/s`) | `0.66 GB` | Snappy interactive agent feel |
+| **`32K` tokens** | `16.46 s` | `30.7 ms` (`33 tok/s`) | `5.24 GB` | User stares at a frozen spinner |
+| **`128K` tokens** | **`140.82 s`** | `36.5 ms` (`27 tok/s`) | **`20.97 GB`** | Unusable without prefix caching; 1 session eats 21 GB VRAM! |
+
+Look at those two panels together—two numbers jump straight off the screen:
+1. **The Prefill Cliff:** A `128K`-token cold prompt takes **`140.8 seconds`** just to produce the *first* token on a single GPU. Even across an 8-GPU tensor-parallel cluster, a cold `128K` prefill burns double-digit seconds before a single word streams back.
+2. **The KV-Cache VRAM Tax:** A single `128K` session consumes **`20.97 GB`** of GPU HBM *just to hold its KV-cache*—on top of the `70 GB` model weights. On an 80 GB GPU, you literally run out of memory after **a single concurrent user** unless you use paged memory management (**PagedAttention / vLLM**, Kwon et al., 2023) and aggressive context hygiene.
+
+<Callout variant="tip">
+**Builder's Intuition:** Think of **Prefill** as reading a whole book at once (limited by how fast your brain processes pages) and **Decode** as flipping through a 70-gigabyte filing cabinet every single time you want to write one word (limited by how fast your arms can carry folders). Long prompts hurt **TTFT** dramatically and eat **VRAM** linearly; long outputs hurt **total wall-clock time** linearly.
+</Callout>
+
+---
+
+## The Inference Mathematics Primer: Five Equations Every Agent Builder Should Know
+
+You do not need to memorize Transformer backpropagation proofs to engineer fast AI systems. You only need **five back-of-the-envelope equations**. With these five formulas and a pocket calculator, you can predict your agent's TTFT, decode speed, GPU memory ceiling, concurrency limit, and multi-turn API bill *before* writing a single line of deployment code.
+
+### Prefill Compute: Where Linear Projections Meet Quadratic Attention
+
+During a forward pass over a prompt of length $S$ tokens, every parameter in the model's linear weight matrices (query/key/value projections, output projections, and feed-forward MLPs) participates in **one multiply and one add**—that is **`2` floating-point operations (FLOPs)** per parameter per token. Across $N_{\text{params}}$ weights and $S$ prompt tokens, the linear layers cost $2 N_{\text{params}} S$ FLOPs.
+
+On top of that, self-attention multiplies the $S \times d_{\text{model}}$ Query matrix against the $d_{\text{model}} \times S$ Key matrix (`2 d_model S^2` FLOPs per layer) and then multiplies the resulting $S \times S$ attention scores by the $S \times d_{\text{model}}$ Value matrix (another `2 d_model S^2` FLOPs per layer). Across $L$ Transformer layers, total Prefill compute is:
+
+$$
+\text{FLOPs}_{\text{prefill}}(S) \approx \underbrace{2 N_{\text{params}} S}_{\text{Linear projections } O(S)} + \underbrace{4 L d_{\text{model}} S^2}_{\text{Self-attention } O(S^2)}
+$$
+
+That single equation hides a crucial crossover point. Setting the two terms equal tells you the exact prompt length $S^*$ where quadratic attention overtakes linear matrix multiplies:
+
+$$
+S^* = \frac{N_{\text{params}}}{2 L d_{\text{model}}}
+$$
+
+Plug in the `70B`-parameter model ($N_{\text{params}} = 70 \times 10^9$, $L = 80$ layers, $d_{\text{model}} = 8192$):
+
+$$
+S^* = \frac{70 \times 10^9}{2 \times 80 \times 8192} \approx 53,405 \text{ tokens}
+$$
+
+* **Below `~53K` tokens:** Prefill time grows roughly **linearly** with prompt length—doubling a `4K` prompt to `8K` roughly doubles TTFT.
+* **Above `~53K` tokens:** The $S^2$ attention term takes over. Going from `32K` to `128K` (`4×` longer prompt) does not take `4×` longer—it jumps nearly **`8.6×`** (from `16.5 s` to `140.8 s` on a single H100 at `450 TFLOPS` effective FP8 throughput).
+
+That is why dumping an entire `100K`-token codebase into an uncached agent loop feels dramatically slower than `25×` a `4K` prompt.
+
+### The KV-Cache Memory Equation: Why GQA Saved Long-Context Agents
+
+At every layer $l \in \{1, \dots, L\}$, the model caches two tensors for every token in the context window—a **Key vector** and a **Value vector**—each with $n_{\text{kv}}$ attention heads of width $d_{\text{head}}$, stored at $b$ bytes per number (`2` bytes for FP16/BF16, `1` byte for FP8):
+
+$$
+\text{KV}_{\text{bytes}}(S) = 2 \times L \times n_{\text{kv}} \times d_{\text{head}} \times S \times b
+$$
+
+Plug the `70B` FP8 model ($L = 80$, $d_{\text{head}} = 128$, $b = 1$ byte) into this equation at $S = 131,072$ (`128K` tokens) under two different attention architectures:
+
+* **Classic Multi-Head Attention (MHA, $n_{\text{kv}} = 64$ heads):**
+  $$
+  \text{KV}_{\text{MHA}} = 2 \times 80 \times 64 \times 128 \times 131,072 \times 1 \approx 171.8 \text{ GB}
+  $$
+  A *single* user's KV-cache would overflow two 80 GB H100 GPUs before generating a single word!
+* **Grouped-Query Attention (GQA, $n_{\text{kv}} = 8$ KV heads shared across 64 Query heads):**
+  $$
+  \text{KV}_{\text{GQA}} = 2 \times 80 \times 8 \times 128 \times 131,072 \times 1 \approx 21.47 \text{ GB} \quad (\approx 20.97 \text{ GiB / } 160 \text{ KB per token})
+  $$
+
+Now you can calculate your **hard concurrency ceiling** on a single 80 GB GPU in two seconds:
+
+$$
+B_{\max} = \left\lfloor \frac{\text{VRAM}_{\text{total}} - M_{\text{weights}} - M_{\text{activations}}}{\text{KV}_{\text{bytes}}(S)} \right\rfloor
+$$
+
+With `70 GB` locked by model weights and `~2 GB` for runtime activations, only `~8 GB` of HBM remains for KV-cache. At `32K` tokens (`5.24 GB` per request), that GPU can hold **only 1 concurrent agent session** (`B_max = 1`). Even at `4K` tokens (`0.66 GB`), it caps out at `12` concurrent sessions. That exact constraint is why frontier serving clusters shard 70B+ models across 4 or 8 GPUs via **Tensor Parallelism**—not just for extra FLOPS, but to unlock hundreds of gigabytes of pooled HBM for concurrent KV-caches.
+
+### Arithmetic Intensity & The Roofline Model: Why Decode Starves Your GPU
+
+Why does Prefill saturate a GPU's tensor cores while Decode leaves `98%+` of them sitting idle? The answer comes from the **Roofline Model** of computer architecture.
+
+Every GPU operation moves some number of bytes from HBM memory and performs some number of FLOPs on them. The ratio between the two is **Arithmetic Intensity** $I$ (measured in FLOPs per byte):
+
+$$
+I = \frac{\text{FLOPs performed}}{\text{Bytes read from HBM}}
+$$
+
+Every GPU also has a fixed hardware **Ridge Point** $I_{\text{ridge}}$—the exact arithmetic intensity required to keep its compute cores 100% fed:
+
+$$
+I_{\text{ridge}} = \frac{\text{Peak Compute (FLOPS)}}{\text{HBM Bandwidth (Bytes/s)}}
+$$
+
+For the H100 FP8 setup (`450 TFLOPS` effective compute, `2.6 TB/s` effective HBM bandwidth):
+
+$$
+I_{\text{ridge}} = \frac{450 \times 10^{12}}{2.6 \times 10^{12}} \approx 173 \text{ FLOPs/byte}
+$$
+
+* **If $I > 173$:** The operation does enough math per loaded byte to saturate the tensor cores → **Compute-Bound**.
+* **If $I < 173$:** The tensor cores finish their math instantly and sit idle waiting for the memory bus → **Memory-Bandwidth-Bound**.
+
+Now compute $I$ for **Batch-1 Decode** on an FP8 model ($b = 1$ byte per weight): to generate `1` token, you read $N_{\text{params}} \times 1$ bytes of weights from HBM and perform $2 N_{\text{params}}$ FLOPs:
+
+$$
+I_{\text{decode}}(B = 1) = \frac{2 N_{\text{params}}}{N_{\text{params}} \times 1} = 2 \text{ FLOPs/byte}
+$$
+
+Look at that number: **`2` FLOPs/byte** vs. a hardware ridge point of **`173` FLOPs/byte**. Single-user decode runs **`86×` below the GPU's compute ceiling**—over **`98.8%`** of the silicon's math hardware is literally waiting on memory wires!
+
+Now watch what happens when the serving engine batches **$B$ concurrent users** together during Decode. The GPU reads the `70 GB` of weights from HBM **once**, and multiplies them against all $B$ users' token vectors simultaneously:
+
+$$
+I_{\text{decode}}(B) \approx \frac{2 B \cdot N_{\text{params}}}{N_{\text{params}} \cdot b + B \cdot \text{KV}_{\text{bytes}}(S)}
+$$
+
+At moderate context lengths (where $M_{\text{weights}} \gg B \cdot \text{KV}_{\text{bytes}}$), arithmetic intensity scales linearly as $I_{\text{decode}}(B) \approx 2 B / b$. Batching **`B = 64`** users lifts intensity from `2` to `~128` FLOPs/byte—delivering nearly **`64×` more tokens per second** out of the exact same GPU for almost the exact same per-user Inter-Token Latency! That single formula explains why API providers can sell tokens for pennies per million while a single dedicated GPU serving 1 user feels painfully expensive.
+
+### The Decode Latency Law
+
+Because single-request decode is strictly memory-bandwidth-bound, you can predict Inter-Token Latency (ITL) directly by dividing total bytes streamed per step by HBM bandwidth:
+
+$$
+\text{ITL}(S) \approx \frac{M_{\text{weights}} + \text{KV}_{\text{bytes}}(S)}{\text{BW}_{\text{HBM}}} + t_{\text{overhead}}
+$$
+
+Verify the earlier chart by hand (`M_weights = 70 GB`, `BW_HBM = 2,600 GB/s`, `t_overhead = 1.5 ms`):
+* **At `4K` tokens** ($\text{KV} = 0.66\text{ GB}$): $(70 + 0.66) / 2600 \times 1000 + 1.5 \approx \mathbf{28.7\text{ ms/token}}$ (`34.9 tok/s`).
+* **At `128K` tokens** ($\text{KV} = 20.97\text{ GB}$): $(70 + 20.97) / 2600 \times 1000 + 1.5 \approx \mathbf{36.5\text{ ms/token}}$ (`27.4 tok/s`).
+
+Notice two immediate lessons from that formula:
+1. **Quantization speeds up Decode directly:** Dropping weights from BF16 (`140 GB`) to FP8 (`70 GB`) or INT4 (`35 GB`) cuts $M_{\text{weights}}$ in half or quarters, giving an instant `2×`–`4×` decode speedup because you haul fewer bytes across HBM.
+2. **Mixture-of-Experts (MoE) breaks the size-vs-speed trade-off:** A `600B`-parameter MoE model that activates only `35B` parameters per token only streams `35 GB` of active weights per decode step—giving you frontier capacity at small-model ITL!
+
+### The Multi-Turn Cost Law: Quadratic $O(K^2)$ vs. Linear $O(K)$
+
+Finally, look at why a seemingly cheap `3,000`-token system prompt quietly explodes into a `$48,000` weekend bill inside an agent loop.
+
+Suppose an agent starts with a static prefix of $S_0$ tokens (system prompt + tool schemas) and appends $\Delta S$ new tokens (tool outputs + reasoning) on each of $K$ turns. On turn $k$, the prompt length is $S_0 + (k - 1)\Delta S$. Summing across all $K$ turns gives the **total input tokens billed**:
+
+$$
+T_{\text{total}}(K) = \sum_{k=1}^{K} \big(S_0 + (k - 1)\Delta S\big) = K S_0 + \frac{K(K - 1)}{2} \Delta S
+$$
+
+Notice that second term: **$\frac{K(K-1)}{2}\Delta S$ grows quadratically $O(K^2)$ in the number of turns!** Going from a `5`-turn agent to a `20`-turn agent does not cost `4×` more—the history re-read portion costs **`19×` more**.
+
+Now compare the **dollar cost** with a **Busted Prefix** (paying full uncached price $c_{\text{full}}$ on every token) versus a **Frozen Prefix** (paying full price only on Turn 1's $S_0$ and each turn's fresh $\Delta S$, while paying discounted cached price $c_{\text{cache}} = \alpha \cdot c_{\text{full}}$, typically $\alpha = 0.10$, on all previously seen tokens):
+
+$$
+\text{Cost}_{\text{busted}}(K) = c_{\text{full}} \left[ K S_0 + \frac{K(K-1)}{2}\Delta S \right]
+$$
+
+$$
+\text{Cost}_{\text{frozen}}(K) = c_{\text{full}} \big(S_0 + (K - 1)\Delta S\big) + \alpha \cdot c_{\text{full}} \left[ (K - 1) S_0 + \frac{(K - 1)(K - 2)}{2}\Delta S \right]
+$$
+
+Plug in the 20-turn simulation ($S_0 = 6,000$, $\Delta S = 1,200$, $K = 20$, $c_{\text{full}} = 3.00\text{ USD/M}$, $\alpha = 0.10$):
+* **Total tokens sent across 20 turns:** $20(6000) + \frac{20 \times 19}{2}(1200) = 120,000 + 228,000 = \mathbf{348,000\text{ input tokens}}$.
+* **Busted Prefix (`0%` hit):** `0.348M × $3.00` = **`$1.044`** per session.
+* **Frozen Prefix (`93%` hit):** Only $6,000 + 19(1,200) = 28,800$ tokens pay full price (`$0.086`), while the remaining `319,200` tokens pay `10%` cached price (`$0.096`) → **`$0.182`** per session (**`5.7×` cheaper**)!
+
+| Equation | **Formula** | **What It Predicts in Production** |
+| :--- | :--- | :--- |
+| **Prefill Compute** | $2 N_{\text{params}} S + 4 L d_{\text{model}} S^2$ | Exact prompt length $S^*$ where TTFT turns quadratic |
+| **KV-Cache VRAM** | $2 L n_{\text{kv}} d_{\text{head}} S b$ | Per-session GPU memory & max concurrent users $B_{\max}$ |
+| **Roofline Intensity** | $I = \text{FLOPs}/\text{Bytes}$ vs. $I_{\text{ridge}}$ | Why batch-1 decode wastes `98%` of GPU FLOPS & batching scales |
+| **Decode Latency** | $(M_{\text{weights}} + \text{KV}_{\text{bytes}}) / \text{BW}_{\text{HBM}}$ | Exact streaming speed (`ms/tok`) & why FP8 / MoE are fast |
+| **Multi-Turn Cost** | $K S_0 + \frac{K(K-1)}{2}\Delta S$ | Why uncached agent loops blow up as $O(K^2)$ with turn count |
+
+---
+
+---
+
+## KV-Cache Prefix Stability: The Hidden 6×–13× Lever
+
+If Prefill is so expensive, how do real agent platforms like Claude Code, Cursor, or OpenHands run 25-turn coding sessions without making you wait two minutes on every turn?
+
+The answer is **Prefix KV-Caching** (often called **Prompt Caching** at the API layer, or **RadixAttention** inside inference servers like SGLang and vLLM).
+
+### How Prefix Caching Works Under the Hood
+
+Remember that causal self-attention is strictly **left-to-right**: token `#500` can only attend to tokens `#1` through `#500`. It *never* looks ahead at token `#501`.
+
+That mathematical property creates an extraordinary systems optimization: **if Turn 2 of your agent shares the exact same first 8,000 tokens as Turn 1, then every single Key and Value matrix for those first 8,000 tokens is mathematically identical.**
+
+Instead of throwing the KV-cache away when Turn 1 finishes, the inference server hashes fixed-size blocks of tokens (e.g., 16- or 64-token pages) into a prefix tree in GPU HBM (and spills warm blocks to host CPU RAM). When Turn 2 arrives, the router walks the prefix hash tree, finds an instant hit on the first 8,000 tokens, **skips 95% of the Prefill compute**, and only runs Prefill on the 300 brand-new tokens appended at the end.
+
+### The One-Line Bug That Destroys Everything
+
+Because prefix matching works strictly from **token 0 forward**, the cache is **all-or-nothing after the first differing byte**:
+
+* If token `#15` changes (for example, `Current time: 14:02:01` becomes `Current time: 14:02:09`, or a Python dict serializes JSON tool definitions in non-deterministic key order), the hash mismatches at block 0.
+* Every single block *after* token `#15`—all 8,000 tokens of system instructions, few-shot examples, tool schemas, and prior turns—becomes **100% uncacheable**.
+
+<iframe src="/diagrams/kv-cache-lifecycle.html?theme=dark&embed=1" title="LLM Inference: Prefill, KV-Cache Hit vs. Cache Invalidation" style="width: 100%; aspect-ratio: 920 / 760; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+
+<p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/kv-cache-lifecycle.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
+
+Look at Turn 2 vs. Turn 3 in the sequence diagram above. To see what that single cache-busting bug does to a real multi-turn agent, I simulated a **20-turn agent session** starting with `6,000` tokens of system prompt + tool definitions and appending `1,200` tokens of tool output + reasoning per turn (reaching `~29K` tokens by Turn 20), priced at typical frontier API rates (`$3.00 / 1M` uncached input vs. `$0.30 / 1M` cached input—a `90%` cache discount):
+
+![The One-Line Timestamp Bug: 20-Turn Agent Session With Frozen vs. Busted KV-Cache Prefix](assets/ai02_kv_cache_turn_cost.png)
+
+| 20-Turn Agent Session Metric | **Mutated Prefix (`0%` Cache Hit)** | **Frozen Prefix (`93%` Cache Hit)** | Improvement |
+| :--- | :---: | :---: | :---: |
+| **Cumulative Input Token Cost** | **`$1.044` / session** | **`$0.182` / session** | **`5.7×` cheaper** |
+| **Cumulative Prefill Wait Time** | **`149.1 seconds`** | **`11.6 seconds`** | **`12.9×` faster** |
+
+Read those numbers again. **The exact same model, the exact same 20 turns, the exact same user output**—yet moving one dynamic timestamp from the top of the prompt to the bottom cuts your API bill by **`5.7×`** and cuts cumulative prefill wait time from **`2.5 minutes` down to `11.6 seconds` (`12.9×` faster)**.
+
+### The Four Laws of Cache-Friendly Prompt Engineering
+
+If you build production agents, treat your prompt layout like a memory-aligned C struct:
+
+1. **Freeze the Top:** Put static content first—in strict order of decreasing stability:
+   * `Block 1`: System persona, rules, and formatting instructions (changes once a week)
+   * `Block 2`: Tool JSON schemas, sorted deterministically by tool name and key order (changes on deploys)
+   * `Block 3`: Long static reference documents or repo summaries (stable across a session)
+   * `Block 4`: Append-only conversation & tool-call history
+   * `Block 5`: Dynamic metadata (current timestamp, user session state, live environment variables) — **ALWAYS at the very bottom** of the latest user turn!
+2. **Never Edit Mid-History:** If you silently rewrite or summarize Turn 3 while you are on Turn 12, you invalidate the KV-cache for Turns 4 through 12. Append cleanly until you hit a planned compaction checkpoint.
+3. **Never Dynamically Add/Remove Tools Mid-Session:** Adding or dropping a single tool schema from the tool array shifts every token after it and busts the entire session cache. Keep the tool catalog stable and use state/permissions to gate execution.
+4. **Watch the Cache TTL:** Most hosted inference providers evict unused prefix blocks after `5`–`60` minutes of inactivity. If a human-in-the-loop approval step pauses for 10 minutes, expect a cold-prefill penalty when the loop resumes.
+
+```python
+# BAD: Dynamic timestamp at byte 0 busts 100% of KV-Cache on every turn
+bad_messages = [
+    {"role": "system", "content": f"Time: {now_iso()}\n\n{STATIC_RULES}"},
+    *history,
+    {"role": "user", "content": user_msg},
+]
+
+# GOOD: Byte-identical frozen prefix at the top; dynamic metadata at the very end
+good_messages = [
+    {"role": "system", "content": STATIC_RULES},  # 100% frozen -> hits KV-Cache!
+    *history,                                      # Append-only -> hits KV-Cache!
+    {"role": "user", "content": f"[Current UTC: {now_iso()}]\n{user_msg}"},
+]
+```
+
+---
+
+## Decoding Mechanics & Test-Time Compute Scaling
+
+Once the model finishes Prefill and computes the probability distribution (logits) over its `100,000+` token vocabulary, it still has to **pick the next token**. Most developers leave decoding parameters at their defaults and wonder why their agent works four times and hallucinates a malformed argument on the fifth.
+
+### How Sampling Controls Reliability
+
+At every decode step, the model outputs raw scores $z_i$ for every token in its vocabulary, converted into probabilities via softmax with **Temperature $T$**:
+
+$$
+P(x_i) = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}
+$$
+
+* **Greedy Decoding ($T = 0$):** Always picks the single highest-probability token. Deterministic (up to floating-point batching nondeterminism on GPUs). Best for **tool-argument generation, JSON extraction, SQL synthesis, and routing classifiers** where creativity is a bug.
+* **Low Temperature ($T = 0.1\text{–}0.3$) + Nucleus Sampling (`top_p = 0.9`):** Truncates the long tail of absurd low-probability tokens while allowing minor phrasing flexibility. Good default for coding and technical reasoning.
+* **High Temperature ($T \ge 0.8$):** Flattens the distribution so low-probability tokens get sampled frequently. Useful for brainstorming or generating diverse candidates for **Best-of-$N$** sampling—dangerous inside a live tool-calling loop.
+
+<Callout variant="note">
+**Why `temperature=0` Isn't 100% Bit-Identical on Hosted APIs:** Even at $T=0$, floating-point addition in GPU matrix multiplications is not strictly associative (`(a + b) + c != a + (b + c)`). Because inference servers dynamically batch your request with other users' requests of varying lengths, tiny FP16/BF16 rounding differences near a tie can occasionally flip a borderline token. Always design downstream parsers and evals to handle minor stochastic variance.
+</Callout>
+
+### Test-Time Compute Scaling: Trading Latency for Intelligence
+
+For decades, making a model smarter meant spending more compute during **pre-training** (more GPUs, more tokens, larger weights). Starting in 2024–2026, a second scaling axis reshaped agent engineering: **Test-Time Compute Scaling** (Snell et al., 2024)—spending *more decode tokens at inference time* so the model can think, backtrack, verify, and explore before committing to an answer.
+
+In practice, builders have two ways to spend test-time compute:
+
+1. **Parallel Test-Time Compute (Best-of-$N$ / Majority Voting):** Sample $N$ independent candidate solutions (at $T \approx 0.6$), then score them with a deterministic verifier (like running unit tests on generated code) or take a majority vote. Latency stays relatively flat because all $N$ rollouts run in parallel, but token cost scales as $N\times$.
+2. **Sequential Test-Time Compute (Reasoning Tokens / RLVR):** Models trained with **Reinforcement Learning with Verifiable Rewards (RLVR)** generate an internal chain-of-thought scratchpad (`<thinking>...</thinking>`) before emitting the final response or tool call. Because the model can spot its own algebraic mistakes, test edge cases, and revise plans mid-stream, accuracy on hard multi-step tasks jumps dramatically.
+
+The engineering catch is **wall-clock latency**. Sequential reasoning tokens are generated inside the **memory-bandwidth-bound Decode phase**—one token at a time. Every `2,000` thinking tokens adds `~30 seconds` of wait time at `65 tokens/sec`:
+
+![Test-Time Compute Scaling: Trading Wall-Clock Latency for Reasoning Accuracy](assets/ai04_test_time_scaling_frontier.png)
+
+Look at the curve above:
+* Moving from a direct single-pass baseline (`48.0%`) to a moderate **`2,000`-token thinking budget** delivers a massive **`+30.4` percentage-point jump** (`78.4%`) in `31.2 seconds`—right near the interactive UX ceiling.
+* Pushing the thinking budget `8×` higher to **`16,000` tokens** drives latency to **`246.6 seconds` (>4 minutes)** for only **`+8.9` extra points** (`87.3%`).
+
+**The Production Takeaway:** Never run a single static reasoning budget for every node in a Compound AI System. Route trivial steps (intent classification, schema extraction, log filtering) to a **zero-thinking fast model (`<500 ms`)**, and reserve high test-time compute budgets strictly for hard planning, architecture, or root-cause debugging nodes where waiting 30 seconds saves 30 minutes of broken tool loops.
+
+---
+
+## Context Rot: Why Advertised Context Windows Lie
+
+Every frontier model datasheet proudly advertises a massive context window: `128K`, `200K`, `1M` tokens. That number invites a seductive engineering shortcut: *"Why bother building clean retrieval or pruning tool logs? Just dump the entire repository, every previous API response, and 40 pages of documentation straight into the prompt!"*
+
+Try that in a real agent, and watch what happens. By Turn 10, the model forgets constraints stated in the system prompt, confuses an error message from Turn 3 with the current state on Turn 10, and repeats tool calls it already executed.
+
+This failure mode has a name: **Context Rot** (Hong et al., 2025; Anthropic Engineering, 2025).
+
+### Why Needle-in-a-Haystack Benchmarks Mislead Builders
+
+Model labs typically prove long-context capability with **Needle-in-a-Haystack (NIAH)** tests: hide one random sentence (*"The secret passkey is 84920"*) inside `100,000` tokens of Paul Graham essays, then ask the model to copy the passkey back. Frontier models score **`93%–99%`** on NIAH—so developers assume a `128K` context window works just as sharply at token `100,000` as it does at token `4,000`.
+
+NIAH only tests **surface lexical matching**—finding one bright red needle inside completely unrelated gray haystack text. Real AI agents almost never do that. Real agents operate in a **high-interference haystack**:
+* 15 stale JSON payloads from earlier API calls with *nearly identical keys*
+* 4 old stack traces from bugs that were already fixed three turns ago
+* Conflicting drafts, partial file reads, and verbose HTTP headers
+
+Inside the Transformer, softmax self-attention must distribute a fixed probability mass (`sum = 1.0`) across *every* token in the window. As tens of thousands of semi-relevant distractor tokens pile up, **attention dilution** spreads attention weight thinner and thinner across competing distractors—and **positional bias** creates a deep U-shaped accuracy trough right in the middle of the context (**Lost in the Middle**, Liu et al., 2024).
+
+![Context Rot: Why Advertised 128K Context Windows Collapse Under Real Agent Tool Noise](assets/ai03_context_rot_decay.png)
+
+Look at the stark divergence in the two panels above:
+* **Left Panel (Context Rot Under Tool Noise):** While synthetic Needle-in-a-Haystack copy accuracy barely budges (`99.4% → 93.1%` at `128K`), real multi-step agent reasoning buried under noisy tool logs collapses from **`90.4%` at `4K` tokens** down to **`51.8%` at `64K`** and **`35.9%` at `128K`**—even though the prompt is still technically "inside" the model's context limit.
+* **Right Panel (Lost in the Middle):** Even at moderate lengths, models exhibit strong **primacy bias** (remembering the very start) and **recency bias** (remembering the very end), while suffering a **`25.6` percentage-point accuracy drop** when a critical constraint or retrieved fact sits buried at the `40%–60%` midpoint of the prompt.
+
+### The Four Practical Defenses Against Context Rot
+
+Taming context rot is the heart of **Context Engineering**—treating the context window as scarce, high-value working RAM rather than an infinite append-only dump:
+
+1. **Tool Output Budgeting & Truncation:** Never let a raw `grep`, SQL query, or browser DOM snapshot dump `15,000` unfiltered tokens into the loop. Cap every tool response (e.g., first 80 lines + summary count + pointer to a file/ID if the agent wants to inspect a specific slice).
+2. **Observation Masking:** In a 20-turn coding or debugging loop, the *reasoning* from Turn 4 still matters, but the `4,000`-token raw file dump from Turn 4 does not. Replace old bulky tool outputs with a 1-line placeholder (`[Tool output omitted: read_file(auth.py) — 312 lines]`) once they are older than $K$ turns.
+3. **Structured Compaction Checkpoints:** When context crosses a clean working budget (often `40%–50%` of the nominal window—well *before* rot accelerates), run a dedicated summarization step that distills the trajectory into a compact state ledger (`Goal`, `Confirmed Facts`, `Files Modified`, `Open Blockers`) and starts a fresh, razor-sharp window.
+4. **Place Critical Constraints at the Edges:** Put hard invariants in the **frozen system prefix** (primacy zone) and restate immediate step goals or active schema constraints right at the **tail of the prompt** (recency zone)—never bury them in the middle of retrieved documents.
+
+| Symptom in Production | **Root Physics Cause** | **Immediate Engineering Fix** |
+| :--- | :--- | :--- |
+| **API bill is 5×–10× higher than expected** | Dynamic token near byte 0 invalidating Prefix KV-Cache | Freeze system prompt + sorted tool schemas at top; move timestamps to end |
+| **15–40s pause before first token streams** | Cold Prefill $O(N^2)$ attention on massive uncached prompt | Stabilize prefix cache + cap working context under `32K` tokens |
+| **Agent ignores rules past Turn 10** | Context Rot + attention dilution from raw tool logs | Truncate tool outputs + mask old observations + compact state |
+| **Agent misses a retrieved doc right in the prompt** | Lost-in-the-Middle U-curve positional trough | Rerank top chunks to edges (beginning/end) + trim low-score chunks |
+| **2-minute latency on simple routing steps** | Spending sequential test-time thinking tokens everywhere | Split Compound AI System: fast non-thinking router → deep thinker only when needed |
+
+---
+
+## Serving Engines Under the Hood: PagedAttention, Continuous Batching & Speculative Decoding
+
+Even if you never host your own GPU cluster and only call hosted APIs, understanding how modern inference engines (**vLLM**, **SGLang**, **TensorRT-LLM**) schedule your requests explains *why* API latency spikes at noon, *why* structured short outputs fly while long reasoning streams crawl, and *why* prompt caching behaves the way it does.
+
+Three systems breakthroughs power almost every production LLM server today—and each one maps directly to a classic computer-science idea you already know.
+
+### PagedAttention: Virtual Memory for the KV-Cache
+
+Earlier, I showed that a single `128K`-token session on a 70B FP8 model consumes **`20.97 GB`** of KV-cache memory. In early serving engines (circa 2022–2023), the server had to pre-allocate one giant **contiguous slab of VRAM** up to the maximum possible sequence length for every incoming request, because it did not know in advance whether the model would stop at 100 tokens or 4,000 tokens.
+
+The result was catastrophic internal fragmentation: **`60%–80%` of GPU memory sat completely wasted** in reserved-but-unused slabs, limiting batch sizes to just a handful of concurrent users.
+
+**PagedAttention** (Kwon et al., 2023, the core of vLLM) solved this by borrowing **virtual memory paging** directly from Linux and operating systems:
+* Instead of one contiguous slab, each request's KV-cache is split into fixed-size **KV blocks** (e.g., 16 tokens per block) scattered anywhere in physical GPU HBM.
+* A lightweight **block table** maps logical token positions to physical VRAM blocks on the fly—allocating new blocks only as decode actually produces tokens.
+* Even better: just like copy-on-write memory pages in `fork()`, **multiple requests sharing the same system prompt point to the exact same physical KV blocks** in VRAM with zero duplication. That is the physical mechanism that makes **Prefix Caching** and **Best-of-$N$ parallel sampling** economically viable at scale.
+
+### Continuous (Iteration-Level) Batching
+
+In naive static batching, the GPU groups 8 requests together and cannot return *any* response—or admit a waiting 9th request—until the single **longest** request in the batch finishes generating its final token. If Request #1 is a 10-token JSON router and Request #2 is a 3,000-token reasoning essay, Request #1 sits trapped for 45 seconds doing nothing.
+
+Modern servers run **Continuous Batching** (also called *iteration-level scheduling*):
+* At **every single decode step** (every ~30 ms), the scheduler checks which requests emitted an end-of-sequence (`EOS`) token, evicts them immediately, and slots a waiting request from the queue straight into the freed batch slot.
+* **Chunked Prefill** goes one step further: instead of letting a massive 64K-token prefill stall every active decode user for 20 seconds, the server slices the long prefill into 2K-token chunks and interleaves them with ongoing decode steps so interactive streaming stays smooth.
+
+### Speculative Decoding: Cheating the Memory-Bandwidth Wall
+
+Remember why Decode is slow: to generate `1` token, the GPU has to haul `70 GB` of weights across HBM memory—yet it has *plenty* of spare arithmetic FLOPS sitting idle. Checking **5 tokens in parallel** takes almost the exact same wall-clock time as generating **1 token**, because you only read the `70 GB` of weights **once**!
+
+**Speculative Decoding** exploits that asymmetry brilliantly:
+1. A tiny, blazing-fast **draft model** (or an internal lightweight draft head like Medusa / Eagle) guesses the next $k = 5$ tokens in `~4 ms` total.
+2. The giant `70B` **target model** scores all 5 drafted tokens **in a single parallel forward pass** (`~30 ms`).
+3. Using a simple rejection-sampling check, the server accepts every matching prefix token up to the first mismatch—and mathematically guarantees the final output distribution is **100% identical** to running the giant model alone.
+
+On predictable text like boilerplate code, JSON keys, or quoting text directly from the context window, speculative decoding routinely delivers **`2×–3×` faster decode speed** with zero quality loss.
+
+---
+
+## Reading an Inference Trace: Budgeting Real Agent Latency
+
+When an agent feels "slow," beginners guess (*"Maybe the model is overloaded?"*). Senior systems engineers pull the trace and decompose every single turn into its three exact additive components:
+
+$$
+T_{\text{turn}} = \underbrace{T_{\text{TTFT}}(\text{uncached tokens})}_{\text{Prefill}} + \underbrace{N_{\text{out}} \times \text{ITL}}_{\text{Decode}} + \underbrace{T_{\text{tool}}}_{\text{External I/O}}
+$$
+
+Notice how completely different bottlenecks dominate different turns of the *same* agent:
+
+| Agent Step | **Dominant Bottleneck** | **Typical Wall-Clock Breakdown** | **What Actually Speeds It Up** |
+| :--- | :---: | :--- | :--- |
+| **Turn 1: Intent Router** (`4K` prompt, `15` JSON tokens) | Cold Prefill + Network | `350 ms` TTFT + `120 ms` Decode = **`0.47 s`** | Smaller fast model + frozen prefix |
+| **Turn 2: Repo Search Tool** (`grep` + vector query) | External Tool I/O | `220 ms` TTFT + `280 ms` Decode + `1.8 s` I/O = **`2.30 s`** | Parallelize independent tool calls |
+| **Turn 5: Deep Root-Cause Plan** (`2K` thinking tokens) | Sequential Decode | `400 ms` TTFT + `30.8 s` Decode = **`31.2 s`** | Cap thinking budget + stream progress |
+| **Turn 14: Unpruned Bug Loop** (`45K` busted prefix) | Cold Re-Prefill | `22.4 s` TTFT + `2.1 s` Decode = **`24.5 s`** | Fix prefix cache bust + mask old tool logs |
+
+### Instrumenting Every LLM Call From Day One
+
+Never ship an agent loop without logging **five numbers** on every single model call: `prompt_tokens`, `cached_tokens`, `output_tokens`, `ttft_ms`, and `total_ms`. A 15-line wrapper around your model client catches prefix-cache regressions in CI before they ever hit a weekend production bill:
+
+```python
+import time
+from dataclasses import dataclass
+
+@dataclass
+class TurnMetrics:
+    turn: int
+    prompt_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    ttft_ms: float
+    total_ms: float
+
+    @property
+    def cache_hit_rate(self) -> float:
+        return self.cached_tokens / max(1, self.prompt_tokens)
+
+    @property
+    def itl_ms(self) -> float:
+        decode_ms = max(0.0, self.total_ms - self.ttft_ms)
+        return decode_ms / max(1, self.output_tokens - 1)
+
+# Alert immediately if a multi-turn session drops below 70% prefix cache hit rate
+def assert_cache_health(m: TurnMetrics) -> None:
+    if m.turn >= 2 and m.cache_hit_rate < 0.70:
+        raise RuntimeWarning(
+            f"Prefix cache regression on turn {m.turn}: "
+            f"{m.cache_hit_rate:.1%} hit rate (check for dynamic text near byte 0)"
+        )
+```
+
+Look at that `assert_cache_health` check. If any teammate accidentally drops a `datetime.utcnow()`, a random `request_id`, or an unsorted dictionary into the system prompt, your integration test flags the cache-hit collapse immediately on Turn 2—long before it ever burns `$48,000` over a weekend.
+
+---
+
+## Putting the Physics Together
+
+Before you write a single ReAct loop, plug in an MCP server, or spin up a multi-agent swarm, these five laws of inference physics already govern whether your system will feel instantaneous and surgical—or slow, expensive, and brittle:
+
+1. **Reach for a Compound AI Workflow before an open-ended Agent**—keep authorization, loop bounds, and schema validation in the deterministic control plane.
+2. **Respect the Prefill vs. Decode split**—Prefill is compute-bound (TTFT) and grows quadratically at long contexts; Decode is memory-bandwidth-bound (ITL) and strictly sequential.
+3. **Guard your Prefix KV-Cache like production memory alignment**—one misplaced timestamp at the top of a system prompt turns a `$0.18` / `11.6 s` session into a `$1.04` / `149.1 s` bill.
+4. **Spend Test-Time Compute selectively**—use `T = 0` and fast models for deterministic routing/extraction, and allocate reasoning budgets only where multi-step verification pays off.
+5. **Treat the Context Window as scarce RAM, not a landfill**—advertised `128K`–`1M` limits measure capacity, not reasoning sharpness. Keep the signal-to-noise ratio high before Context Rot quietly hollows out your agent.
+
+In the next post of this series, I build directly on top of this engine layer: **wiring the model to real tools cleanly through deterministic workflows, ReAct & CodeAct loops, constrained decoding, Agent-Computer Interfaces (ACIs), and the Model Context Protocol (MCP).**
+
+---
+
+## References
+
+1. Zaharia, M., Khattab, O., Chen, L., Davis, J. Q., Miller, H., Potts, C., Zou, J., Carbin, M., Frankle, J., Rao, N., & Ghodsi, A. (2024). *The shift from models to compound AI systems*. Berkeley Artificial Intelligence Research (BAIR) Blog. https://bair.berkeley.edu/blog/2024/02/18/compound-ai-systems/
+2. Anthropic. (2024). *Building effective agents*. Anthropic Engineering. https://www.anthropic.com/research/building-effective-agents
+3. Anthropic. (2025). *Effective context engineering for AI agents*. Anthropic Engineering. https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents
+4. Liu, N. F., Lin, K., Hewitt, J., Paranjape, A., Bevilacqua, M., Petroni, F., & Liang, P. (2024). Lost in the middle: How language models use long contexts. *Transactions of the Association for Computational Linguistics*, 12, 157–173. https://doi.org/10.1162/tacl_a_00638
+5. Hong, K., Troynikov, A., & Huber, J. (2025). *Context rot: How increasing input tokens impacts LLM performance*. Chroma Research. https://research.trychroma.com/context-rot
+6. Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu, C. H., Gonzalez, J. E., Zhang, H., & Stoica, I. (2023). Efficient memory management for large language model serving with PagedAttention. *Proceedings of the 29th Symposium on Operating Systems Principles (SOSP)*, 611–626.
+7. Snell, C., Lee, J., Xu, K., & Kumar, A. (2024). Scaling LLM test-time compute optimally can be more effective than scaling model parameters. *arXiv preprint arXiv:2408.03314*. https://arxiv.org/abs/2408.03314
+8. Kapoor, S., Stroebl, B., Siegel, Z. S., Nadgir, N., & Narayanan, A. (2025). AI agents that matter. *Transactions on Machine Learning Research (TMLR)*. https://arxiv.org/abs/2407.01502

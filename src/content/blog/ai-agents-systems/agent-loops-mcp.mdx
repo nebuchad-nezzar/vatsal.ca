@@ -1,0 +1,381 @@
+---
+title: 'Agent Loops, Tool Interfaces & MCP'
+description: 'You do not need a 40,000-line agent framework to ship reliable AI—you need the right control-flow pattern, grammar-constrained outputs, and an error-tolerant tool interface.'
+date: 2026-12-26
+order: 2
+listInBlog: true
+tags: ['AI-Agents', 'LLM-Systems', 'MCP', 'Tool-Use', 'Context-Engineering']
+image: 'assets/banner-02.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+An engineering team decides to modernize its internal customer-support triage pipeline. For two years, a boring 140-line Python script handled 96% of incoming tickets in under two seconds: classify the ticket, query the billing database, and route it to the right queue.
+
+Then someone replaces that script with an "autonomous agent" wrapped in a popular orchestration framework and hands it **38 raw REST API endpoints**.
+
+Within 48 hours, three things break simultaneously. First, simple lookups that used to take two seconds now burn **11 to 14 LLM round-trips** because the model keeps browsing unrelated endpoints. Second, roughly once every twelve tickets, the model hallucinates an extra comma or an invalid enum string inside a deeply nested JSON filter, crashing the tool parser. Third, whenever an upstream API returns a terse `400 Bad Request`, the agent has no idea *which* parameter failed, so it apologizes politely and retries the exact same malformed call six times in a row until the timeout kills it.
+
+None of those failures are intelligence problems. They are **control-flow and interface design problems**.
+
+In the first post of this series, I unpacked the hardware physics inside the LLM itself—Prefill, Decode, Prefix KV-Caching, and Context Rot. Now it is time to wire that engine to the outside world. In this deep dive, I walk through **the five deterministic workflows you should try before building a loop**, **how ReAct, CodeAct, ReWOO, and Reflexion actually work**, **how Finite-State-Machine (FSM) constrained decoding kills malformed JSON at the logit level**, **why human APIs break agents and how to design Agent-Computer Interfaces (ACIs)**, **how the Model Context Protocol (MCP) standardizes tool surfaces (and its hidden schema-tax trap)**, and **how to keep a 30-turn trajectory clean inside a 150-line raw Python harness**.
+
+---
+
+## Before You Build a Loop: The Five Deterministic Workflows
+
+Every time you hand control flow to an LLM inside an open-ended loop, you pay three real taxes: **higher latency** (sequential round-trips), **higher token cost** (quadratic history growth), and **compounding step error**. If a single step succeeds with probability $p = 0.94$, a 10-step autonomous loop succeeds end-to-end with probability:
+
+$$
+P_{\text{success}}(k) = p^k = 0.94^{10} \approx 53.9\%
+$$
+
+Nearly half of your trajectories fail—not because the model is dumb, but because `0.94` raised to the tenth power is brutal.
+
+That is why seasoned AI systems engineers follow a simple rule formalized by Anthropic Engineering (2024): **always start with the simplest deterministic workflow that solves the problem, and only graduate to an open-ended agent loop when the number of required steps cannot be known in advance.**
+
+Nearly every real-world LLM workflow collapses into **five clean building blocks**:
+
+### Prompt Chaining (Sequential Pipeline)
+Split a complex task into fixed, sequential steps where each LLM call handles one narrow job, and **deterministic Python code validates the output between steps** (gates).
+* **Example:** *Step 1 (LLM):* Extract raw requirements from a messy email → *Gate (Code):* Verify required fields exist → *Step 2 (LLM):* Draft a structured engineering spec → *Step 3 (LLM):* Translate into German.
+* **Why it wins:** You trade one giant, fragile prompt for three tiny, laser-focused calls with programmatic checkpoints in between.
+
+### Routing (Classify Then Specialize)
+Use a fast, cheap classifier (a small non-thinking model at `T = 0`, or even a logistic regression / embedding router) to inspect the incoming request and send it down a specialized downstream branch.
+* **Example:** Billing questions go to a deterministic SQL lookup pipeline; refund policy questions go to a RAG retriever; complex technical bugs go to a frontier reasoning model.
+* **Why it wins:** You stop paying frontier-model latency and cost on trivial traffic, and each branch gets a razor-sharp system prompt without conflicting instructions.
+
+### Parallelization (Sectioning & Voting)
+Run multiple independent LLM calls concurrently via `asyncio.gather()` and aggregate the results in code. It comes in two flavors:
+* **Sectioning:** Break one large job into independent chunks (e.g., running a security check, a style check, and a logic check simultaneously on a pull request—cutting wall-clock latency by `3×`).
+* **Voting (Best-of-$N$):** Run the same high-stakes classification or code-review prompt 3–5 times with slight sampling diversity and require majority consensus before flagging an alert.
+
+### Orchestrator–Workers (Dynamic Decomposition)
+Unlike fixed Parallelization—where the subtasks are hardcoded upfront—an **Orchestrator LLM** inspects a complex input (like a feature request across a codebase), dynamically generates a list of subtasks, dispatches them to stateless **Worker LLMs** in parallel, and passes all worker outputs into a final **Synthesizer**.
+* **Why it wins:** Handles variable-scope tasks (editing 2 files vs. 14 files) without letting any single worker drown in the entire repository's context.
+
+### Evaluator–Optimizer (Generate & Critique Loop)
+One LLM generates a candidate output (a SQL query, a translation, a technical summary) and a second **Evaluator**—ideally backed by a deterministic verifier like a SQL `EXPLAIN` plan, a compiler, or a strict rubric—grades it and returns specific, actionable feedback until the output passes or hits a hard retry cap (`max_iters = 3`).
+
+| Workflow Pattern | **Control Flow** | **When to Reach for It** | **Primary Failure Mode** |
+| :--- | :---: | :--- | :--- |
+| **Prompt Chaining** | Fixed sequence + code gates | Multi-stage transformations with clear intermediate artifacts | Error propagates if intermediate gate is weak |
+| **Routing** | Conditional branch | Diverse user intents needing different models or prompts | Misclassification sends request to wrong branch |
+| **Parallelization** | Fan-out / fan-in | Independent sub-checks or high-stakes voting | Cost scales $N\times$; weak aggregator loses signal |
+| **Orchestrator–Workers** | Dynamic fan-out | Subtasks depend on input (e.g., multi-file refactoring) | Orchestrator creates redundant or overlapping splits |
+| **Evaluator–Optimizer** | Bounded feedback loop | Clear pass/fail criteria (code tests, schema, tone rubric) | Infinite nitpicking if evaluator lacks a hard cap |
+
+---
+
+## Open-Ended Agent Loops: ReAct, CodeAct, ReWOO & Reflexion
+
+Eventually, you hit problems where no static workflow works: debugging an unfamiliar production crash, investigating a multi-table data anomaly, or implementing a feature where the next file you need to read depends entirely on what you discover in the previous file. That is where **autonomous agent loops** earn their keep.
+
+Almost every modern agent harness is a variation of four foundational loop patterns.
+
+### ReAct (Reason + Act)
+Introduced by Yao et al. (2023), **ReAct** is the baseline loop of modern AI agents. On every turn, the model emits a short natural-language **Thought** (what it knows and what it needs next), followed by a structured **Action** (a JSON tool call). The harness executes the tool, appends the **Observation** back into the conversation history, and loops until the model emits a final answer.
+
+* **Strength:** Dead simple to implement, inspect, and debug. Works with any tool-calling model.
+* **Weakness:** Every single intermediate step—even a trivial loop or `filter()` over 500 JSON rows—forces a brand-new LLM round-trip and shoves the raw intermediate payload back into the context window, accelerating Context Rot and latency.
+
+### CodeAct (Executable Code as the Action Space)
+Instead of forcing the model to communicate through dozens of narrow JSON tool calls, **CodeAct** (Wang et al., 2024) gives the model a single, vastly more expressive action: **write and execute Python code inside an isolated sandbox** (where your tools are exposed as ordinary Python functions).
+
+Why is CodeAct such a massive leap over raw ReAct? Because LLMs have trained on billions of lines of Python, and **code natively gives the agent `for` loops, `if/else` branching, list comprehensions, regexes, data frames, and variable state**—without burning a single extra LLM round-trip!
+
+<iframe src="/diagrams/react-vs-codeact.html?theme=dark&embed=1" title="ReAct Multi-Turn JSON vs. CodeAct Single-Turn Execution" style="width: 100%; aspect-ratio: 920 / 760; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+
+<p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/react-vs-codeact.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
+
+Look at the animated flow above. To find the top 3 failing API endpoints from 500 log rows:
+* **ReAct** calls `list_logs(limit=500)` (`14,000` tokens dumped into context) → calls `filter_errors(code=500)` (`4,200` tokens dumped into context) → calls `group_and_sort(top=3)` → synthesizes answer. **3 LLM turns, ~18,000 noisy tokens.**
+* **CodeAct** writes 6 lines of Python inside the sandbox (`fetch`, `filter`, `Counter.most_common(3)`, `print`) and receives **3 lines of clean stdout (`85` tokens)**. **1 LLM turn, 200× fewer tokens.**
+
+### ReWOO (Reasoning Without Observation)
+In **ReWOO** (Xu et al., 2023), the planner drafts the **entire execution DAG upfront** using symbolic variable placeholders (`#E1 = search("Q3 revenue")`, `#E2 = calc("#E1 / 12")`), executes all independent tool calls in parallel without calling the LLM in between, and runs one final solver call at the end.
+* **Strength:** Slashes token burn and latency on predictable multi-hop research queries.
+* **Weakness:** Brittle when Step 1 returns an unexpected error or empty result that invalidates the rest of the upfront plan.
+
+### Reflexion (Verbal Reinforcement Learning Across Trials)
+Introduced by Shinn et al. (2023), **Reflexion** wraps an outer feedback loop around an agent: when a trajectory fails an external verifier (e.g., unit tests fail), the model generates a concise **self-reflection** diagnosing *why* it failed (*"My regex stripped negative signs; preserve leading `-` on retry"*) and stores that lesson in episodic memory before starting the next attempt.
+
+### Quantifying the Control-Flow Trade-Off
+
+To compare when a deterministic workflow beats a loop—and when CodeAct overtakes ReAct—I modeled end-to-end reliability and wall-clock latency across a 10-point **Task Open-Endedness & Branching Complexity** scale (from `1 = fixed ticket triage` to `10 = open-ended multi-file debugging`):
+
+![Control-Flow Trade-Offs: Deterministic Workflow vs. ReAct vs. CodeAct Across Task Complexity](assets/ai05_workflow_vs_agent_frontier.png)
+
+* **Low Complexity (`1`–`4`):** The **Deterministic Workflow** wins decisively (`97.2%` reliability vs. `89.5%` for ReAct at Complexity `2`, with `4×` lower latency). Putting an autonomous loop here only adds cost and failure modes.
+* **The Crossover Zone (`~5`):** Once tasks require branching that cannot be enumerated upfront, fixed workflows fall off a cliff (`56% → 9%`).
+* **High Complexity (`7`–`10`):** **CodeAct** dominates raw **ReAct**—at Complexity `9`, CodeAct delivers **`72.5%` accuracy vs. `53.0%`** while running **`2.4×` faster** (`19.0 s` vs. `46.0 s`) because local Python execution replaces expensive sequential LLM turns.
+
+---
+
+## Structured Outputs & Constrained Decoding
+
+Ask an LLM via prompt alone: *"Please return ONLY valid JSON matching this schema. Do not include markdown fences or commentary."*
+
+On a single call with a flat 3-key object, a frontier model obeys `99.2%` of the time. That sounds great—until your agent runs a **10-step trajectory** with nested objects, typed enums, and arrays of union types.
+
+If each call has a `5.4%` schema error rate (Level 3 nested objects), the probability that a 10-call trajectory completes with **zero** JSON violations is $(1 - 0.054)^{10} = 57.4\%$—meaning **`42.6%` of your agent runs crash on a syntax error!** At Level 5 recursive schemas (`19.5%` per-call error), **`88.6%`** of 10-step runs fail on broken JSON.
+
+### How Finite-State-Machine (FSM) Constrained Decoding Works
+
+Modern inference engines (Outlines, vLLM, SGLang, llama.cpp, and hosted Structured Outputs APIs) eliminate JSON syntax errors completely—not by "prompting harder," but by **modifying the token probability distribution during Decode**.
+
+Every JSON Schema compiles into a **Context-Free Grammar (CFG)** or **Finite-State Machine (FSM)** (Willard & Louf, 2023). At every decode step $t$, the FSM knows the exact subset of vocabulary tokens $\mathcal{V}_{\text{valid}}(s_t) \subset \mathcal{V}$ that are grammatically legal from the current parser state $s_t$. Before softmax turns raw logits $z_i$ into probabilities, the inference engine applies a binary mask $m_i$:
+
+$$
+\tilde{z}_i = \begin{cases} z_i & \text{if token } i \in \mathcal{V}_{\text{valid}}(s_t) \\ -\infty & \text{otherwise} \end{cases}
+\qquad \Longrightarrow \qquad
+P(x_i \mid s_t) = \frac{\exp(\tilde{z}_i / T)}{\sum_{j \in \mathcal{V}_{\text{valid}}(s_t)} \exp(\tilde{z}_j / T)}
+$$
+
+Because $\exp(-\infty) = 0$, **the probability of emitting a stray markdown backtick, a trailing comma, an unquoted key, or an illegal enum value becomes mathematically `0.000%`**. Even better: when only one valid token exists (such as the literal key `"status": "` or a closing brace `}`), **Jump-Forward Decoding** skips the GPU forward pass entirely and injects those deterministic tokens in zero microseconds!
+
+![Why Prompting Fails at Scale: 10-Turn Tool-Call Schema Failure Rate vs. FSM Constrained Decoding](assets/ai06_constrained_decoding_failure.png)
+
+| Schema Complexity (`10`-Step Trajectory) | **Prompt-Only JSON Failure** | **Prompt + 1 Parse Retry** | **FSM Constrained Decoding** |
+| :--- | :---: | :---: | :---: |
+| **Level 1 (Flat Keys)** | `7.7%` | `0.1%` | **`0.0%`** |
+| **Level 3 (Nested Objects)** | **`42.6%`** | `2.9%` | **`0.0%`** |
+| **Level 5 (Deep Recursive Unions)** | **`88.6%`** | `32.1%` | **`0.0%`** |
+
+### The Hidden Trap: Constrained Decoding Can Hurt Reasoning
+
+There is one subtle catch that trips up almost every engineer who turns on strict JSON mode for the first time: **grammar guarantees valid syntax, not valid logic.**
+
+Worse, if your schema forces the model to emit the final answer key on token #1—for example, `{"is_vulnerable": true, "reason": "..."}`—the model has to commit to `true` or `false` *before* it has generated a single reasoning token to think through the problem! Empirical studies (Tam et al., 2024) show that forcing rigid JSON too early degrades multi-step reasoning accuracy noticeably.
+
+**The 1-Line Fix:** Always put a `reasoning` or `analysis` string field **first** in your JSON schema (or let the model use a dedicated thinking block before the constrained tool call), and place the decision/action fields **last**:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "analysis": { "type": "string", "description": "Step-by-step diagnosis before choosing an action." },
+    "action": { "type": "string", "enum": ["query_logs", "restart_worker", "escalate"] },
+    "target_service": { "type": "string" }
+  },
+  "required": ["analysis", "action", "target_service"],
+  "additionalProperties": false
+}
+```
+
+Because autoregressive generation moves left-to-right, the model fills out `"analysis"` first—spending compute to think—and then conditions `"action"` on its own analysis while still enjoying `0.0%` syntax failure.
+
+---
+
+## Agent-Computer Interfaces (ACIs): Why Human APIs Break Agents
+
+In software engineering, teams obsess over **UI/UX** (Human-Computer Interfaces) so humans don't click the wrong button. Yet when those same engineers build an AI agent, they lazily hand it raw Linux `bash` or dump 40 raw internal microservices directly into the tool list and wonder why it flails.
+
+As Yang et al. (2024) demonstrated with **SWE-agent**, the exact same frontier LLM can jump **`+15` to `+25` percentage points** in benchmark solve rate—without changing a single model weight—purely by replacing raw human CLI tools with a purpose-built **Agent-Computer Interface (ACI)**.
+
+### Five Rules of Production ACI Design
+
+1. **Compact, Windowed Outputs (Never Dump 50,000 Lines):**
+   * *Human tool:* `cat server.log` prints 18,000 lines because a human has a terminal scrollbar.
+   * *Agent tool:* `read_file(path, start_line=1, end_line=100)` always returns a clean 100-line slice with explicit line numbers, total line count, and a clear footer: `[Showing lines 1-100 of 1,420. Pass start_line=101 to read more.]`.
+2. **Coarse-Grained High-Level Actions Over Fine-Grained Micro-Tools:**
+   * *Bad ACI:* Separate tools for `open_file`, `move_cursor`, `delete_char`, `insert_char`, `save_file`.
+   * *Good ACI:* One atomic `replace_block(path, target, replacement)` tool that validates exact uniqueness, writes atomically, and **automatically runs a fast linter/syntax check before returning**. If the edit introduces a Python `SyntaxError`, the tool *rejects the edit immediately* and hands the exact line error back so the model self-corrects on the very next turn instead of leaving broken code on disk.
+3. **Actionable Error Messages (Error Recovery as a First-Class Output):**
+   * *Bad error:* `Error 400: Invalid parameter.` (The agent guesses blindly and loops 5 times.)
+   * *Good error:* `Invalid 'status' value 'completed'. Allowed values: ['open', 'in_progress', 'closed']. Retry with one of these exact strings.`
+   * Treat every tool error string as a mini-prompt that guides the agent directly to the fix.
+4. **Poka-Yoke (Mistake-Proofing) Arguments:**
+   * Prefer **absolute file paths** over relative paths (agents constantly lose track of `cwd` after a `cd` command).
+   * Prefer **flat, self-explanatory parameters** (`date_from="2026-01-01"`) over cryptic flags (`-q -x --fmt=2`).
+   * Give every tool an explicit **dry-run or reversible mode** for state-mutating operations.
+5. **Unambiguous Tool Descriptions With Concrete Examples:**
+   * If two tools overlap (`search_docs` vs. `query_knowledge_base`), the model will flip a coin between them. Merge overlapping tools, and include one crystal-clear usage example inside each description showing edge-case formatting.
+
+---
+
+## The Model Context Protocol (MCP): USB-C for Agent Tools
+
+For the first two years of tool-calling agents, every engineering team suffered from the **$M \times N$ Integration Problem**. If you had $M = 5$ AI clients (your IDE, your internal Slack bot, your CI code reviewer, your CLI agent, your web copilot) and $N = 10$ data/tool systems (GitHub, Postgres, Linear, Sentry, Slack, Google Drive, etc.), you had to write and maintain **$M \times N = 50$ custom integration adapters**.
+
+The **Model Context Protocol (MCP)**—originally open-sourced by Anthropic and now maintained under the Linux Foundation—solves this the same way **LSP (Language Server Protocol)** solved code editors and **USB-C** solved hardware cables: it turns an $M \times N$ mess into **$M + N$**. You write one MCP Server for Postgres, and every MCP-compatible Host/Client plugs into it cleanly over a standardized **JSON-RPC 2.0** wire protocol (over `stdio` for local processes or Streamable HTTP for remote services).
+
+### The Three MCP Primitives
+
+MCP cleanly separates capabilities into three distinct primitives based on **who controls them**:
+
+| MCP Primitive | **Controlled By** | **What It Does** | **Concrete Example** |
+| :--- | :---: | :--- | :--- |
+| **Tools** | Model-controlled | Executable functions with JSON Schemas that can read, compute, or mutate state | `run_sql_query`, `create_github_pr`, `restart_pod` |
+| **Resources** | Application-controlled | Read-only structured data identified by URIs (`postgres://db/schema`, `file:///repo/README.md`) | Attaching live schema or log snapshots into context |
+| **Prompts** | User-controlled | Reusable, parameterized prompt templates exposed as slash commands or workflows | `/review-pr`, `/diagnose-incident` |
+
+<iframe src="/diagrams/agent-harness-mcp.html?theme=dark&embed=1" title="Raw Agent Harness & MCP Tool Architecture" style="width: 100%; aspect-ratio: 1195 / 558; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+
+<p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/agent-harness-mcp.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
+
+Look at the architecture boundary above. The **MCP Client & Gate** sits squarely inside the **Deterministic Agent Harness**—never inside the LLM. That gives you a single choke point to enforce authentication, read-only vs. write scopes, rate limits, and audit logging across every external server without trusting the model to behave.
+
+### The Hidden MCP Gotcha: Tool Bloat & The Schema Tax
+
+MCP makes plugging in new servers *so* frictionless that builders routinely connect 10 or 15 MCP servers to a single agent—exposing **`150` to `250` tools** simultaneously.
+
+That creates two silent performance killers:
+1. **The Prefix Schema Tax:** Each tool definition (name, description, parameter schema, enum docs) averages `120`–`250` tokens. Connecting `180` tools dumps **`25,000+` tokens of JSON schemas into your system prompt on Turn 1**—before the user has even typed `"Hello"`!
+2. **Tool-Selection Confusion:** As the number of overlapping tools crosses ~25–35, tool-calling accuracy drops noticeably as the model mixes up similarly named endpoints across different MCP servers.
+
+**How Production Harnesses Fix MCP Tool Bloat:**
+* **Keep active tool surfaces tight (`≤ 20` tools per agent role).** Split specialized permissions across dedicated sub-workflows instead of handing one generalist 200 tools.
+* **Lazy / Deferred Tool Discovery (Meta-Tool Pattern):** Expose one tiny `search_tools(query)` meta-tool (or load only the relevant server's tools for the current task phase) rather than stuffing all 200 schemas into the prompt upfront—while keeping your core frozen prefix intact so you don't bust the KV-cache mid-session.
+
+---
+
+## Trajectory Context Hygiene & Why Raw Harnesses Beat Heavy Frameworks
+
+Even with perfect workflows, constrained decoding, and crisp MCP tools, a multi-turn agent still faces one relentless physical enemy: **trajectory bloat**.
+
+Suppose your coding or research agent starts with a `5,500`-token frozen system prefix. On every turn, the model writes `~450` tokens of reasoning + tool call, and the tool returns an average `5,200` tokens of source files, API JSON, or test logs. Watch what happens over a 30-turn debugging session under three different context-management strategies:
+
+![Trajectory Context Hygiene Over 30 Turns: Raw Append vs. Observation Masking vs. Compaction](assets/ai07_context_hygiene_token_burn.png)
+
+* **Raw Unpruned Loop:** Appending every tool output verbatim blows past the `~45K` practical Context-Rot zone by **Turn 7**, and crashes straight through the **`128K` hard context ceiling at Turn 22** (hitting `175K` tokens by Turn 30).
+* **Observation Masking:** Keeps the model's full reasoning chain intact, keeps the **last `K = 4` raw tool outputs** verbatim, and replaces every older bulky tool output with a compact 1-line stub (`[Omitted 410-line output from read_file("billing.py") on Turn 3]`). By Turn 30, active context stays at **`41.0K` tokens**—a **`4.3×` reduction** with almost zero loss of trajectory awareness!
+* **Rolling Structured Compaction:** Whenever active context crosses `30K` tokens, the harness pauses, summarizes completed steps into a structured `2.5K`-token state ledger (`Goal`, `Verified Facts`, `Edits Applied`, `Remaining Steps`), and resets the working history—holding peak context strictly **`≤ 28.1K` tokens forever**, even across a 100-turn autonomous run.
+
+<Callout variant="tip">
+**KV-Cache Harmony Rule:** Remember from Post 1 that mutating old turns invalidates the Prefix KV-Cache! Do **not** mask or compact on *every single turn*—that would bust your cache continuously. Instead, append cleanly for `N` turns (riding `90%+` KV-cache hits), and trigger Observation Masking or Compaction at **deliberate checkpoints** (e.g., every `8` turns or whenever context crosses `35K` tokens).
+</Callout>
+
+### Why a 150-Line Raw Harness Beats Heavy Frameworks
+
+Every six months, a new heavyweight agent framework promises to abstract away loops, prompts, memory, and tool calling behind ten layers of decorators, callbacks, and graph DSLs.
+
+In production, senior engineers consistently strip those frameworks back out and write a **100-to-200-line raw `asyncio` harness** instead. Why?
+1. **Prompt Transparency:** You need to see the *exact* byte-for-byte messages array sent to the model so you can verify Prefix KV-Cache alignment and debug Context Rot. Frameworks love silently injecting hidden prompt wrappers that bust caches.
+2. **Deterministic Error & Budget Control:** Handling tool timeouts, max-turn caps, token-spend circuit breakers, and custom observation masking takes 30 lines of plain Python—and zero hours fighting opaque framework exceptions.
+3. **Zero Abstraction Churn:** Model APIs and MCP are already clean, standardized primitives. An agent loop is literally a `while` loop with a budget guard.
+
+Here is the complete skeleton of a production-grade, framework-free **bounded `asyncio` agent harness** with explicit turn caps, token budgets, per-tool timeouts, actionable error wrapping, and checkpointed observation masking:
+
+```python
+import asyncio
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable, Awaitable
+
+@dataclass
+class HarnessBudget:
+    max_turns: int = 15
+    max_total_tokens: int = 120_000
+    tool_timeout_sec: float = 15.0
+    compact_every_n_turns: int = 6
+    keep_recent_obs: int = 4
+
+@dataclass
+class AgentState:
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    total_tokens: int = 0
+    turns: int = 0
+
+def mask_old_observations(messages: list[dict[str, Any]], keep_last: int) -> list[dict[str, Any]]:
+    """Replace bulky tool outputs older than `keep_last` turns with 1-line stubs."""
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    to_mask = set(tool_indices[:-keep_last]) if len(tool_indices) > keep_last else set()
+    cleaned = []
+    for i, m in enumerate(messages):
+        if i in to_mask and len(m.get("content", "")) > 400:
+            cleaned.append({
+                **m,
+                "content": f"[Observation masked: {m.get('name', 'tool')} returned {len(m['content'])} chars earlier]",
+            })
+        else:
+            cleaned.append(m)
+    return cleaned
+
+async def run_bounded_agent(
+    system_prompt: str,
+    user_task: str,
+    tools: dict[str, Callable[..., Awaitable[str]]],
+    llm_call: Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any]]],
+    budget: HarnessBudget = HarnessBudget(),
+) -> str:
+    state = AgentState(messages=[
+        {"role": "system", "content": system_prompt},  # 100% frozen prefix
+        {"role": "user", "content": user_task},
+    ])
+
+    while state.turns < budget.max_turns and state.total_tokens < budget.max_total_tokens:
+        state.turns += 1
+
+        # Checkpoint hygiene (preserves KV-cache between checkpoints)
+        if state.turns > 1 and state.turns % budget.compact_every_n_turns == 0:
+            state.messages = mask_old_observations(state.messages, budget.keep_recent_obs)
+
+        resp = await llm_call(state.messages)
+        state.total_tokens += resp.get("usage", {}).get("total_tokens", 0)
+        state.messages.append(resp["message"])
+
+        tool_calls = resp["message"].get("tool_calls") or []
+        if not tool_calls:
+            return resp["message"].get("content", "")
+
+        # Execute independent tool calls concurrently with strict timeouts
+        async def _exec(call: dict[str, Any]) -> dict[str, Any]:
+            name = call["function"]["name"]
+            args = json.loads(call["function"]["arguments"])
+            if name not in tools:
+                return {"role": "tool", "tool_call_id": call["id"], "name": name,
+                        "content": f"Error: Unknown tool '{name}'. Available: {sorted(tools)}"}
+            try:
+                out = await asyncio.wait_for(tools[name](**args), timeout=budget.tool_timeout_sec)
+                return {"role": "tool", "tool_call_id": call["id"], "name": name, "content": out[:6000]}
+            except asyncio.TimeoutError:
+                return {"role": "tool", "tool_call_id": call["id"], "name": name,
+                        "content": f"Error: Tool '{name}' timed out after {budget.tool_timeout_sec}s. Narrow your query."}
+            except Exception as exc:
+                return {"role": "tool", "tool_call_id": call["id"], "name": name,
+                        "content": f"Error executing '{name}': {type(exc).__name__}: {exc}. Fix arguments and retry."}
+
+        results = await asyncio.gather(*(_exec(c) for c in tool_calls))
+        state.messages.extend(results)
+
+    return f"Stopped cleanly: reached safety budget ({state.turns} turns, {state.total_tokens} tokens)."
+```
+
+Look at how much real production engineering lives inside those ~75 lines:
+* **Zero hidden prompts:** `system_prompt` stays byte-identical on index `0` for maximum Prefix KV-Cache hits.
+* **Hard termination bounds:** Both `max_turns` and `max_total_tokens` guarantee an agent can never spin infinitely overnight.
+* **Parallel tool execution + hard timeouts:** Independent tool calls run concurrently via `asyncio.gather()`, and a hung external API never freezes the loop.
+* **Actionable error recovery:** Unknown tools, timeouts, and exceptions are caught and returned as clear, structured recovery hints rather than crashing the process.
+* **Checkpointed observation masking:** Keeps a 30-turn trajectory well below the Context-Rot zone without busting the KV-cache on every turn.
+
+---
+
+## Putting the Harness Together
+
+Wiring an LLM to the real world is where most weekend prototypes fall apart—and where disciplined systems engineering pays off immediately:
+
+1. **Default to a Deterministic Workflow** (Chaining, Routing, Parallelization, Orchestrator–Workers, or Evaluator–Optimizer) and only open up an autonomous loop when branching truly cannot be predicted upfront.
+2. **Prefer CodeAct over chatty JSON ReAct** whenever tasks involve filtering, aggregating, or iterating over data—local Python execution inside a sandbox slashes both LLM round-trips and context pollution.
+3. **Turn on FSM Constrained Decoding** to drive tool-call syntax errors to `0.0%`—and put a `reasoning` field *before* the action fields so strict grammar never starves model thinking.
+4. **Design an Agent-Computer Interface (ACI), not a human CLI**—windowed outputs, atomic self-validating edits, and actionable error messages beat dumping 38 raw REST endpoints every time.
+5. **Standardize on MCP, but guard against Tool Bloat**—keep active tool catalogs lean (`≤ 20` tools) or defer discovery so JSON schemas don't eat 25,000 tokens of your prefix.
+6. **Own your loop in a clean, bounded raw harness** with explicit turn/token budgets and checkpointed observation masking.
+
+Now that the agent can think cleanly and invoke tools reliably, it still has one glaring blind spot: **it knows nothing about your private knowledge base, and its memory resets the instant the session ends.** In Post 3 of this series, I tackle **Hybrid Retrieval (BM25 + Dense + RRF + Cross-Encoder Reranking + ColBERT) and Tiered OS-Style Agent Memory (MemGPT & Mem0).**
+
+---
+
+## References
+
+1. Anthropic. (2024). *Building effective agents*. Anthropic Engineering. https://www.anthropic.com/research/building-effective-agents
+2. Yao, S., Zhao, J., Yu, D., Du, N., Shafran, I., Narasimhan, K., & Cao, Y. (2023). ReAct: Synergizing reasoning and acting in language models. *International Conference on Learning Representations (ICLR)*. https://arxiv.org/abs/2210.03629
+3. Wang, X., Chen, Y., Yuan, L., Zhang, Y., Li, Y., Peng, H., & Ji, H. (2024). Executable code actions elicit better LLM agents. *International Conference on Machine Learning (ICML)*. https://arxiv.org/abs/2402.01030
+4. Xu, B., Peng, Z., Lei, B., Mukherjee, S., Liu, Y., & Xu, D. (2023). ReWOO: Decoupling reasoning from observations for efficient augmented language models. *arXiv preprint arXiv:2305.18323*. https://arxiv.org/abs/2305.18323
+5. Shinn, N., Cassano, F., Gopinath, A., Narasimhan, K., & Yao, S. (2023). Reflexion: Language agents with verbal reinforcement learning. *Advances in Neural Information Processing Systems (NeurIPS)*, 36. https://arxiv.org/abs/2303.11366
+6. Yang, J., Jimenez, C. E., Wettig, A., Lieret, K., Yao, S., Narasimhan, K., & Press, O. (2024). SWE-agent: Agent-computer interfaces enable automated software engineering. *Advances in Neural Information Processing Systems (NeurIPS)*, 37. https://arxiv.org/abs/2405.15793
+7. Willard, B. T., & Louf, R. (2023). Efficient guided generation for large language models. *arXiv preprint arXiv:2307.09702*. https://arxiv.org/abs/2307.09702
+8. Tam, Z. R., Wu, C.-K., Tsai, Y.-L., Lin, C.-Y., Lee, H.-y., & Chen, Y.-N. (2024). Let me speak freely? A study on the impact of format restrictions on performance of large language models. *arXiv preprint arXiv:2408.02442*. https://arxiv.org/abs/2408.02442
+9. Model Context Protocol. (2025). *Model Context Protocol Specification*. Linux Foundation / Anthropic. https://modelcontextprotocol.io/specification

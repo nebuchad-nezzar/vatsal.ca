@@ -1,0 +1,18 @@
+---
+title: 'AI Agents & Systems: Production Engineering Series'
+description: 'A five-part engineering deep dive into building reliable AI agents—from GPU inference physics and KV-caching to MCP harnesses, hybrid memory, multi-agent limits, and security.'
+date: 2026-12-25
+tags: ['AI-Agents', 'LLM-Systems', 'Series']
+image: 'assets/banner-series.jpg'
+authors: ['vatsal']
+---
+
+Building an AI agent that works in a 3-turn laptop demo takes an afternoon. Engineering one that survives real traffic, long horizons, adversarial inputs, and predictable latency budgets is a systems-engineering discipline.
+
+This five-part series walks through the complete stack in the exact order you build a production agent from the ground up. Every post stands on its own, and you can navigate the entire series chronologically from the sidebar on the right:
+
+1. **Inference Physics, Compound AI & Context Rot** — How Prefill, Decode, Prefix KV-Caching, Test-Time Compute, and Context Rot govern latency, cost, and reasoning sharpness before you ever wire up a tool.
+2. **Agent Loops, Tool Interfaces & MCP** — Deterministic workflows vs. ReAct/CodeAct loops, constrained decoding, Agent-Computer Interfaces (ACIs), the Model Context Protocol, and raw bounded harnesses.
+3. **Hybrid Retrieval & Tiered Agent Memory** — BM25 + Dense + Reciprocal Rank Fusion + Cross-Encoder reranking, ColBERT, Agentic RAG, and OS-style virtual memory paging with conflict resolution.
+4. **Multi-Agent Systems: When More Agents Help or Hurt** — Step-error compounding, orchestration topologies, handoff loss, git worktrees, and the A2A protocol.
+5. **Evaluating, Grading & Securing AI Agents** — Environment benchmarks, reward hacking, `pass@k` vs. `pass^k`, calibrated LLM-as-a-Judge pipelines, indirect prompt injection, and defense-in-depth sandboxing.

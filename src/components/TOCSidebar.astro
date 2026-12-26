@@ -56,7 +56,7 @@ const premiumPostsForPromo = allPremiumPosts
                   <div class="flex items-center gap-2">
                     <div class="bg-border h-px flex-1" />
                     <span class="text-muted-foreground text-xs font-medium">
-                      Subposts
+                      Contents
                     </span>
                     <div class="bg-border h-px flex-1" />
                   </div>
@@ -91,8 +91,8 @@ const premiumPostsForPromo = allPremiumPosts
                 ) : (
                   <div
                     class={cn(
-                      'border p-2',
-                      section.subpostId === currentPostId ? 'bg-muted' : '',
+                      'border-border/50 rounded-md border p-2.5',
+                      section.subpostId === currentPostId ? 'bg-muted/60' : '',
                     )}
                   >
                     <ul class="flex list-none flex-col gap-y-2">
@@ -321,6 +321,20 @@ const premiumPostsForPromo = allPremiumPosts
       TOCScrollMask.update()
     }
 
+    static handleLinkClick(e: Event) {
+      const link = (e.target as HTMLElement)?.closest<HTMLAnchorElement>(
+        'a[data-heading-link]',
+      )
+      if (!link) return
+      const href = link.getAttribute('href')
+      if (!href || !href.startsWith('#')) return
+      const target = document.getElementById(decodeURIComponent(href.slice(1)))
+      if (!target) return
+      e.preventDefault()
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      history.replaceState(null, '', href)
+    }
+
     static init() {
       state.reset()
       HeadingRegions.build()
@@ -341,12 +355,18 @@ const premiumPostsForPromo = allPremiumPosts
         this.handleTOCScroll,
         options,
       )
+      document
+        .getElementById('toc-sidebar-container')
+        ?.addEventListener('click', this.handleLinkClick)
     }
 
     static cleanup() {
       window.removeEventListener('scroll', this.handleScroll)
       window.removeEventListener('resize', this.handleResize)
       state.scrollArea?.removeEventListener('scroll', this.handleTOCScroll)
+      document
+        .getElementById('toc-sidebar-container')
+        ?.removeEventListener('click', this.handleLinkClick)
 
       Object.assign(state, {
         activeIds: [],

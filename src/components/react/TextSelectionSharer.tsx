@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react'
 import { FaXTwitter, FaLinkedinIn, FaEnvelope } from 'react-icons/fa6'
-import { motion, AnimatePresence } from 'framer-motion'
 
 interface TextSelectionSharerProps {
   canonicalUrl?: string
@@ -23,20 +22,16 @@ const TextSelectionSharer: React.FC<TextSelectionSharerProps> = ({
   postTitle,
 }) => {
   const [show, setShow] = useState(false)
-  const [position, setPosition] = useState({ x: 0, y: 0 })
+  const [position, setPosition] = useState({ x: 0, y: 0, below: false })
   const [selectedText, setSelectedText] = useState('')
 
   useEffect(() => {
-    const handleSelectionChange = () => {
-      const selection = window.getSelection()
-      if (!selection || selection.isCollapsed) {
-        setShow(false)
-      }
-    }
+    let timer: number | undefined
+    let lastScrollY = window.scrollY
 
-    const handleMouseUp = () => {
+    const updateFromSelection = () => {
       const selection = window.getSelection()
-      if (!selection || selection.isCollapsed) {
+      if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
         setShow(false)
         return
       }
@@ -48,43 +43,70 @@ const TextSelectionSharer: React.FC<TextSelectionSharerProps> = ({
       }
 
       const range = selection.getRangeAt(0)
-      const rect = range.getBoundingClientRect()
-
+      const rects = Array.from(range.getClientRects()).filter(
+        (r) => r.width > 0 && r.height > 0,
+      )
+      const rect = rects[0] || range.getBoundingClientRect()
       if (rect.width === 0 || rect.height === 0) {
         setShow(false)
         return
       }
 
-      setPosition({
-        x: rect.left + rect.width / 2,
-        y: rect.top - 5,
-      })
+      const margin = 76
+      const x = Math.min(
+        Math.max(rect.left + rect.width / 2, margin),
+        window.innerWidth - margin,
+      )
+      // Flip below if too close to top edge or sticky header
+      const below = rect.top < 96
+      const y = below
+        ? Math.min(rect.bottom + 12, window.innerHeight - 56)
+        : Math.max(rect.top - 12, 56)
+
+      lastScrollY = window.scrollY
+      setPosition({ x, y, below })
       setSelectedText(text)
       setShow(true)
     }
 
+    const handleSelectionChange = () => {
+      const selection = window.getSelection()
+      if (!selection || selection.isCollapsed) {
+        setShow(false)
+      }
+    }
+
+    const scheduleUpdate = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(updateFromSelection, 10)
+    }
+
     const handleScroll = () => {
-      if (document.activeElement === document.body) {
+      if (Math.abs(window.scrollY - lastScrollY) > 12) {
         setShow(false)
       }
     }
 
     document.addEventListener('selectionchange', handleSelectionChange)
-    document.addEventListener('mouseup', handleMouseUp)
-    document.addEventListener('keyup', handleMouseUp)
-    window.addEventListener('scroll', handleScroll, { capture: true })
+    document.addEventListener('mouseup', scheduleUpdate)
+    document.addEventListener('keyup', scheduleUpdate)
+    document.addEventListener('touchend', scheduleUpdate)
+    window.addEventListener('scroll', handleScroll, { passive: true })
 
     return () => {
+      window.clearTimeout(timer)
       document.removeEventListener('selectionchange', handleSelectionChange)
-      document.removeEventListener('mouseup', handleMouseUp)
-      document.removeEventListener('keyup', handleMouseUp)
-      window.removeEventListener('scroll', handleScroll, { capture: true })
+      document.removeEventListener('mouseup', scheduleUpdate)
+      document.removeEventListener('keyup', scheduleUpdate)
+      document.removeEventListener('touchend', scheduleUpdate)
+      window.removeEventListener('scroll', handleScroll)
     }
   }, [])
 
   const shareUrl =
     canonicalUrl || (typeof window !== 'undefined' ? window.location.href : '')
-  const title = postTitle || (typeof document !== 'undefined' ? document.title : '')
+  const title =
+    postTitle || (typeof document !== 'undefined' ? document.title : '')
 
   const quoted = `"${selectedText}"`
   const xText = `${quoted}\n\n${title}\n`
@@ -111,41 +133,45 @@ const TextSelectionSharer: React.FC<TextSelectionSharerProps> = ({
     },
   ]
 
+  if (!show) return null
+
   return (
-    <AnimatePresence>
-      {show && (
-        <motion.div
-          initial={{ opacity: 0, y: 10, scale: 0.95 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: 10, scale: 0.95 }}
-          transition={{ duration: 0.15 }}
-          className="fixed z-[100] flex items-center gap-2 rounded-full bg-background border border-border/60 shadow-lg px-3.5 py-2 backdrop-blur-md"
-          style={{
-            left: position.x,
-            top: position.y - 32,
-            transform: 'translate(-50%, -100%)',
-          }}
-          onMouseDown={(e) => e.preventDefault()}
-        >
-          {shareLinks.map((link) => (
-            <a
-              key={link.name}
-              href={link.href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`transition-colors hover:scale-110 ${link.colorClass}`}
-              title={`Share on ${link.name}`}
-            >
-              <link.icon className="size-4.5" />
-            </a>
-          ))}
-          <div
-            className="absolute left-1/2 -bottom-[5px] w-2.5 h-2.5 bg-background border-r border-b border-border/60 rotate-45 -translate-x-1/2"
-            style={{ zIndex: -1 }}
-          />
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <div
+      data-selection-sharer
+      className="fixed z-[9999]"
+      style={{
+        left: position.x,
+        top: position.y,
+        transform: position.below
+          ? 'translate(-50%, 0)'
+          : 'translate(-50%, -100%)',
+      }}
+    >
+      <div
+        className="relative flex items-center gap-3 rounded-full bg-background border border-border px-3.5 py-2 shadow-lg backdrop-blur-md transition-all duration-150 ease-out"
+        onMouseDown={(e) => e.preventDefault()}
+      >
+        {shareLinks.map((link) => (
+          <a
+            key={link.name}
+            href={link.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`text-foreground transition-all hover:scale-110 ${link.colorClass}`}
+            title={`Share on ${link.name}`}
+          >
+            <link.icon className="size-4" />
+          </a>
+        ))}
+        <div
+          className={`absolute left-1/2 -z-10 h-2.5 w-2.5 -translate-x-1/2 rotate-45 bg-background border-border ${
+            position.below
+              ? '-top-[6px] border-l border-t'
+              : '-bottom-[6px] border-r border-b'
+          }`}
+        />
+      </div>
+    </div>
   )
 }
 

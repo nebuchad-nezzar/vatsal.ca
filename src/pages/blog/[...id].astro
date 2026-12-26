@@ -19,7 +19,6 @@ import { Button } from '@/components/ui/button'
 import Layout from '@/layouts/Layout.astro'
 
 import ShareButtons from '@/components/react/ShareButtons'
-import TextSelectionSharer from '@/components/react/TextSelectionSharer'
 import FollowButtons from '@/components/react/FollowButtons'
 import SubscribeModal from '@/components/react/SubscribeModal'
 import {
@@ -426,21 +425,17 @@ if (isNewsletter) {
       </div>
     )}
 
-    <!-- Right sidebar: Premium Promo Card + Subposts -->
-    <div class="col-start-3 row-span-full hidden xl:block">
-      <div class="sticky top-20">
-        {
-          (hasChildPosts || isCurrentSubpost) && (
-            <SubpostsSidebar
-              parentId={
-                isCurrentSubpost ? getParentId(currentPostId) : currentPostId
-              }
-              className="w-64"
-            />
-          )
-        }
-      </div>
-    </div>
+    <!-- Right sidebar: Subposts (parallel to left TOC) -->
+    {
+      (hasChildPosts || isCurrentSubpost) && (
+        <SubpostsSidebar
+          parentId={
+            isCurrentSubpost ? getParentId(currentPostId) : currentPostId
+          }
+          currentPostId={currentPostId}
+        />
+      )
+    }
     <PostNavigation
       newerPost={navigation.newer}
       olderPost={navigation.older}
@@ -591,10 +586,139 @@ if (isNewsletter) {
       updateReadingProgress()
     })
   </script>
-  <TextSelectionSharer
-    client:load
-    canonicalUrl={new URL(Astro.url.pathname, Astro.site).toString()}
-    postTitle={post.data.title}
-  />
+  <div
+    id="text-selection-sharer"
+    data-canonical-url={new URL(Astro.url.pathname, Astro.site).toString()}
+    data-post-title={post.data.title}
+    style="position:fixed;z-index:9999;left:0;top:0;opacity:0;pointer-events:none;transition:opacity 140ms ease,margin-top 140ms ease;margin-top:6px;transform:translate(-50%,-100%);"
+    class="flex items-center gap-1 rounded-full border border-border/80 bg-background/95 p-1.5 shadow-[0_10px_30px_rgba(0,0,0,0.45)] ring-1 ring-white/5 backdrop-blur-md"
+    role="toolbar"
+    aria-label="Share selected text"
+  >
+    <a data-share="x" target="_blank" rel="noopener noreferrer" title="Share on X" class="flex size-8 items-center justify-center rounded-full text-foreground/85 transition-all hover:scale-105 hover:bg-white/15 hover:text-white">
+      <svg class="size-[15px]" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+    </a>
+    <a data-share="linkedin" target="_blank" rel="noopener noreferrer" title="Share on LinkedIn" class="flex size-8 items-center justify-center rounded-full text-foreground/85 transition-all hover:scale-105 hover:bg-[#0077b5]/15 hover:text-[#0a85c7]">
+      <svg class="size-[17px]" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6.94 5a2 2 0 1 1-4-.002 2 2 0 0 1 4 .002ZM7 8.48H3V21h4V8.48Zm6.32 0H9.34V21h3.94v-6.57c0-3.66 4.77-4 4.77 0V21H22v-7.93c0-6.17-7.06-5.94-8.72-2.91l.04-1.68Z"/></svg>
+    </a>
+    <a data-share="email" title="Share via Email" class="flex size-8 items-center justify-center rounded-full text-foreground/85 transition-all hover:scale-105 hover:bg-[#ea4335]/15 hover:text-[#ea4335]">
+      <svg class="size-[16px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+    </a>
+    <div id="text-selection-sharer-arrow" style="position:absolute;left:50%;bottom:-6px;width:10px;height:10px;transform:translateX(-50%) rotate(45deg);z-index:-1;" class="bg-background/95 border-r border-b border-border/80"></div>
+  </div>
+  <script is:inline>
+    (() => {
+      if (window.__vTextSharerInit) return;
+      window.__vTextSharerInit = true;
+
+      let timer;
+      let lastScrollY = window.scrollY;
+
+      function getEl() {
+        return document.getElementById('text-selection-sharer');
+      }
+
+      function hide() {
+        const el = getEl();
+        if (!el) return;
+        el.style.opacity = '0';
+        el.style.pointerEvents = 'none';
+        el.style.marginTop = '6px';
+      }
+
+      function getCleanText(selection) {
+        if (selection.rangeCount === 0) return '';
+        const frag = selection.getRangeAt(0).cloneContents();
+        frag.querySelectorAll('.katex-mathml').forEach((n) => n.remove());
+        return (frag.textContent || selection.toString()).replace(/\s+/g, ' ').trim();
+      }
+
+      function showForSelection() {
+        const el = getEl();
+        if (!el) return;
+
+        const selection = window.getSelection();
+        if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+          hide();
+          return;
+        }
+
+        const text = getCleanText(selection);
+        if (text.length < 5) {
+          hide();
+          return;
+        }
+
+        const range = selection.getRangeAt(0);
+        const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+        const rect = rects[0] || range.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) {
+          hide();
+          return;
+        }
+
+        const url = el.getAttribute('data-canonical-url') || window.location.href;
+        const title = el.getAttribute('data-post-title') || document.title;
+        const quoted = `"${text}"`;
+        const xText = `${quoted}\n\n${title}\n`;
+        const fullBlock = `${quoted}\n\nRead more — ${title}\n${url} `;
+
+        const xLink = el.querySelector('[data-share="x"]');
+        const liLink = el.querySelector('[data-share="linkedin"]');
+        const emLink = el.querySelector('[data-share="email"]');
+        if (xLink) xLink.setAttribute('href', `https://x.com/intent/tweet?text=${encodeURIComponent(xText)}&url=${encodeURIComponent(url)}`);
+        if (liLink) liLink.setAttribute('href', `https://www.linkedin.com/feed/?shareActive=true&text=${encodeURIComponent(fullBlock)}`);
+        if (emLink) emLink.setAttribute('href', `mailto:?subject=${encodeURIComponent(title)}&body=${encodeURIComponent(fullBlock)}`);
+
+        const margin = 80;
+        const x = Math.min(Math.max(rect.left + rect.width / 2, margin), window.innerWidth - margin);
+        const below = rect.top < 96;
+        const y = below
+          ? Math.min(rect.bottom + 12, window.innerHeight - 56)
+          : Math.max(rect.top - 12, 56);
+
+        el.style.left = `${x}px`;
+        el.style.top = `${y}px`;
+        el.style.transform = below ? 'translate(-50%, 0)' : 'translate(-50%, -100%)';
+
+        const arrow = document.getElementById('text-selection-sharer-arrow');
+        if (arrow) {
+          arrow.style.top = below ? '-6px' : '';
+          arrow.style.bottom = below ? '' : '-6px';
+          arrow.className = below
+            ? 'bg-background/95 border-l border-t border-border/80'
+            : 'bg-background/95 border-r border-b border-border/80';
+        }
+
+        lastScrollY = window.scrollY;
+        el.style.opacity = '1';
+        el.style.pointerEvents = 'auto';
+        el.style.marginTop = '0px';
+      }
+
+      function schedule() {
+        clearTimeout(timer);
+        timer = setTimeout(showForSelection, 15);
+      }
+
+      document.addEventListener('mousedown', (e) => {
+        const el = getEl();
+        if (el && el.contains(e.target)) {
+          e.preventDefault();
+        }
+      });
+      document.addEventListener('mouseup', schedule);
+      document.addEventListener('keyup', schedule);
+      document.addEventListener('touchend', schedule);
+      document.addEventListener('selectionchange', () => {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) hide();
+      });
+      window.addEventListener('scroll', () => {
+        if (Math.abs(window.scrollY - lastScrollY) > 12) hide();
+      }, { passive: true });
+      document.addEventListener('astro:before-swap', hide);
+    })();
+  </script>
   <SubscribeModal client:load />
 </Layout>
