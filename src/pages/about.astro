@@ -2,9 +2,43 @@
 export const prerender = true
 
 import Breadcrumbs from '@/components/Breadcrumbs.astro'
+import Link from '@/components/Link.astro'
 import PageHead from '@/components/PageHead.astro'
 import Layout from '@/layouts/Layout.astro'
+import { SOCIAL_LINKS } from '@/consts'
 import { Content } from '../content/about.mdx'
+
+const tracks = [
+  {
+    title: 'Quantitative Finance & Microstructure',
+    summary: 'Derivatives hedging, market-making, slippage & strategy capacity, market-neutral portfolio construction, and institutional backtesting.',
+    links: [
+      { label: 'Deep Hedging', href: '/blog/deep-hedging' },
+      { label: 'Algorithmic Market-Making', href: '/blog/algorithmic-market-making' },
+      { label: 'Slippage & Market Impact', href: '/blog/slippage-market-impact' },
+      { label: 'Market-Neutral Strategies', href: '/blog/market-neutral-strategies' },
+    ],
+  },
+  {
+    title: 'AI Agents & Inference Systems',
+    summary: 'LLM inference physics, KV-cache economics, tool harnesses & MCP, hybrid retrieval/memory, multi-agent topologies, and eval security.',
+    links: [
+      { label: 'AI Agents & Systems Series', href: '/blog/ai-agents-systems' },
+      { label: 'Inference Physics & Context Rot', href: '/blog/ai-agents-systems/inference-physics' },
+      { label: 'Agent Loops & MCP', href: '/blog/ai-agents-systems/agent-loops-mcp' },
+      { label: 'Evaluating & Securing Agents', href: '/blog/ai-agents-systems/evals-and-security' },
+    ],
+  },
+  {
+    title: 'Distributed & Low-Latency Systems',
+    summary: 'Event-driven messaging, consistent hashing, load balancing, and deterministic infrastructure for high-throughput workloads.',
+    links: [
+      { label: 'Pub/Sub Architecture', href: '/blog/pubsub-architecture' },
+      { label: 'Consistent Hashing', href: '/blog/consistent-hashing' },
+      { label: 'Load Balancing', href: '/blog/load-balancer' },
+    ],
+  },
+]
 ---
 
 <Layout>
@@ -21,48 +55,108 @@ import { Content } from '../content/about.mdx'
 
       <section class="mt-10 pt-8 border-t border-border">
         <div class="mb-6">
+          <h2 class="text-2xl font-semibold mb-2">Research &amp; Writing Tracks</h2>
+          <p class="text-sm text-muted-foreground">
+            Selected technical deep dives across quantitative finance, AI systems, and distributed infrastructure.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {tracks.map((track) => (
+            <div class="p-4 rounded-xl border border-border bg-card/40 flex flex-col justify-between gap-4">
+              <div>
+                <h3 class="text-sm font-semibold text-foreground mb-1.5">{track.title}</h3>
+                <p class="text-xs text-muted-foreground leading-relaxed">{track.summary}</p>
+              </div>
+              <ul class="flex flex-col gap-1.5 pt-2 border-t border-border/60">
+                {track.links.map((item) => (
+                  <li>
+                    <Link
+                      href={item.href}
+                      class="text-xs text-primary hover:underline inline-flex items-center gap-1"
+                    >
+                      <span>{item.label}</span>
+                      <span aria-hidden="true">→</span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section class="mt-10 pt-8 border-t border-border">
+        <div class="mb-6">
           <h2 class="text-2xl font-semibold mb-2">Core Stack</h2>
           <p class="text-sm text-muted-foreground">
-            Languages, quantitative systems, derivatives analytics, and financial data infrastructure.
+            Systems programming, quantitative finance, AI infrastructure, and deterministic financial data pipelines.
           </p>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div class="p-4 rounded-xl border border-border bg-card/40">
-            <h3 class="text-sm font-semibold uppercase tracking-wider text-primary mb-3">Languages & Systems</h3>
+            <h3 class="text-sm font-semibold uppercase tracking-wider text-primary mb-3">Systems &amp; Languages</h3>
             <div class="flex flex-wrap gap-2">
-              {['Python (asyncio)', 'SQL (PostgreSQL / TimescaleDB)', 'TypeScript', 'C++', 'R', 'Docker'].map(skill => (
+              {['C++', 'Python (asyncio)', 'SQL (PostgreSQL / TimescaleDB)', 'TypeScript', 'Pub/Sub & Event Pipelines', 'Docker'].map(skill => (
                 <span class="px-2.5 py-1 rounded-md bg-muted text-xs font-medium text-foreground">{skill}</span>
               ))}
             </div>
           </div>
 
           <div class="p-4 rounded-xl border border-border bg-card/40">
-            <h3 class="text-sm font-semibold uppercase tracking-wider text-primary mb-3">Quantitative & Derivatives</h3>
+            <h3 class="text-sm font-semibold uppercase tracking-wider text-primary mb-3">Quantitative &amp; Derivatives</h3>
             <div class="flex flex-wrap gap-2">
-              {['Options Pricing & Greeks', 'Implied Volatility Surfaces', 'Systematic Backtesting', 'Portfolio Reconciliation', 'Risk Analytics (VaR / ES)', 'Interactive Brokers API'].map(skill => (
+              {['Options Pricing & Greeks', 'Implied Volatility Surfaces', 'Market-Making & Slippage', 'Systematic Backtesting', 'Risk Analytics (VaR / ES)', 'Interactive Brokers API'].map(skill => (
                 <span class="px-2.5 py-1 rounded-md bg-muted text-xs font-medium text-foreground">{skill}</span>
               ))}
             </div>
           </div>
 
           <div class="p-4 rounded-xl border border-border bg-card/40">
-            <h3 class="text-sm font-semibold uppercase tracking-wider text-primary mb-3">Data, Research & AI</h3>
+            <h3 class="text-sm font-semibold uppercase tracking-wider text-primary mb-3">AI Systems &amp; Research</h3>
             <div class="flex flex-wrap gap-2">
-              {['Pandas & NumPy', 'SciPy & Statsmodels', 'PyTorch', 'Scikit-Learn', 'Pydantic Validation', 'LLM & Agentic Workflows'].map(skill => (
+              {['LLM Inference & KV-Cache', 'MCP & Tool Harnesses', 'Hybrid Retrieval (BM25 + Dense)', 'Multi-Agent Orchestration', 'Eval & Security Harnesses', 'PyTorch / SciPy'].map(skill => (
                 <span class="px-2.5 py-1 rounded-md bg-muted text-xs font-medium text-foreground">{skill}</span>
               ))}
             </div>
           </div>
 
           <div class="p-4 rounded-xl border border-border bg-card/40">
-            <h3 class="text-sm font-semibold uppercase tracking-wider text-primary mb-3">Infrastructure & Pipelines</h3>
+            <h3 class="text-sm font-semibold uppercase tracking-wider text-primary mb-3">Infrastructure &amp; Execution</h3>
             <div class="flex flex-wrap gap-2">
-              {['Event-Driven Pipelines', 'TimescaleDB ETL', 'FastAPI & WebSockets', 'Concurrency & ACID Ledgers', 'Automated Testing (pytest)', 'CI/CD'].map(skill => (
+              {['Deterministic State & ACID Ledgers', 'TimescaleDB ETL', 'FastAPI & WebSockets', 'Portfolio Reconciliation', 'Automated Testing (pytest)', 'Cloudflare Workers / CI/CD'].map(skill => (
                 <span class="px-2.5 py-1 rounded-md bg-muted text-xs font-medium text-foreground">{skill}</span>
               ))}
             </div>
           </div>
+        </div>
+      </section>
+
+      <section class="mt-10 pt-8 border-t border-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h2 class="text-lg font-semibold mb-1">Contact</h2>
+          <p class="text-sm text-muted-foreground">
+            Direct inquiries, research notes, and advisory.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <a
+            href="mailto:vatswork10@gmail.com"
+            class="px-3 py-1.5 rounded-md border border-border bg-card/60 hover:bg-muted text-xs font-medium text-foreground transition-colors"
+          >
+            vatswork10@gmail.com
+          </a>
+          {SOCIAL_LINKS.map((link) => (
+            <a
+              href={link.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="px-3 py-1.5 rounded-md border border-border bg-card/60 hover:bg-muted text-xs font-medium text-foreground transition-colors"
+            >
+              {link.label}
+            </a>
+          ))}
         </div>
       </section>
     </div>
