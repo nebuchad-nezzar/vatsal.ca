@@ -5,7 +5,7 @@ import Breadcrumbs from '@/components/Breadcrumbs.astro'
 import Link from '@/components/Link.astro'
 import PageHead from '@/components/PageHead.astro'
 import Layout from '@/layouts/Layout.astro'
-import { SOCIAL_LINKS } from '@/consts'
+import FollowButtons from '@/components/react/FollowButtons'
 import { Content } from '../content/about.mdx'
 
 const tracks = [
@@ -52,6 +52,8 @@ const tracks = [
       <article class="prose">
         <Content />
       </article>
+
+      <FollowButtons client:load className="mt-6" />
 
       <section class="mt-10 pt-8 border-t border-border">
         <div class="mb-6">
@@ -130,33 +132,6 @@ const tracks = [
               ))}
             </div>
           </div>
-        </div>
-      </section>
-
-      <section class="mt-10 pt-8 border-t border-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h2 class="text-lg font-semibold mb-1">Contact</h2>
-          <p class="text-sm text-muted-foreground">
-            Direct inquiries, research notes, and advisory.
-          </p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <a
-            href="mailto:vatswork10@gmail.com"
-            class="px-3 py-1.5 rounded-md border border-border bg-card/60 hover:bg-muted text-xs font-medium text-foreground transition-colors"
-          >
-            vatswork10@gmail.com
-          </a>
-          {SOCIAL_LINKS.map((link) => (
-            <a
-              href={link.href}
-              target="_blank"
-              rel="noopener noreferrer"
-              class="px-3 py-1.5 rounded-md border border-border bg-card/60 hover:bg-muted text-xs font-medium text-foreground transition-colors"
-            >
-              {link.label}
-            </a>
-          ))}
         </div>
       </section>
     </div>
