@@ -1,0 +1,20 @@
+---
+title: 'LLM Engineering Foundations: From Early Neural NLP to Guardrails'
+description: 'A seven-part hands-on series walking through the complete applied LLM stack—early neural NLP (2016–2020), Transformer self-attention from scratch, vector similarity & HNSW/LSH, BM25 & FAISS retrieval, LLMs Quantization, NeMo Guardrails, and financial fine-tuning.'
+date: 2024-10-02
+tags: ['LLM', 'NLP', 'Retrieval', 'Quantization', 'Fine-Tuning', 'Series']
+image: 'assets/banner-series.jpg'
+authors: ['vatsal']
+---
+
+Most tutorials treat large language models as a single API call. In practice, getting a language model to behave reliably on real domain data requires understanding seven distinct layers—from early neural NLP pipelines and Transformer self-attention, through vector similarity geometry, retrieval engines, and model quantization, all the way to programmatic guardrails and domain fine-tuning.
+
+This seven-part series documents the complete progression in chronological order alongside my open-source [Large-Language-Models](https://github.com/nebuchad-nezzar/Large-Language-Models) notebook repository:
+
+1. **From Early Neural NLP (2016–2020) to Foundation Models: Pipelines, Ambiguities & AI Search** — Word2Vec/GloVe, RNN/LSTM bottlenecks, lexical/syntactic/semantic ambiguities, subword tokenization (BPE/WordPiece), `spaCy` NER & dependency pipelines, and a product/API teardown of Perplexity.ai.
+2. **Inside the Transformer: Self-Attention From Scratch, LLM Arithmetic & ML System Design** — Encoder/Decoder families, coding causal & multi-head self-attention from scratch in PyTorch, why GPT models approximate arithmetic statistically, fine-tuning `bert-base-uncased` (109.5M params), dense embeddings & DPR, and the 8-layer production ML infrastructure stack.
+3. **Vector Similarity Geometry, Approximate Nearest Neighbors, LSH & HNSW** — Euclidean ($L_2$) vs. Cosine vs. Dot Product, six additional distance/similarity geometries (Manhattan, Minkowski, Chebyshev, Mahalanobis, Jaccard, Hamming), the Curse of Dimensionality, Locality Sensitive Hashing (LSH), and Hierarchical Navigable Small World (HNSW) graphs.
+4. **Document Retrieval From Scratch: TF-IDF, BM25 & FAISS Quantization** — Why raw context windows fail on long financial text, implementing TF-IDF and Okapi BM25 (`k1`, `b`) from scratch, and scaling dense search from `IndexFlatL2` to `IndexIVFFlat` Voronoi partitions in FAISS.
+5. **LLMs Quantization** — A visual-first deep dive from IEEE 754 bit layouts and worked Absmax/Zero-Point math through outliers, `LLM.int8()`, `SmoothQuant`, `GPTQ`, `AWQ`, `QLoRA` NF4 double quantization, `GGUF` K-quants, `BitNet` 1.58-bit, `QAT` with `STE`, and KV-cache compression.
+6. **Enforcing LLM Guardrails with NeMo & Colang** — Why system prompts leak under adversarial or off-topic inputs, and how to build deterministic conversational rails with NVIDIA NeMo Guardrails and Colang.
+7. **Structured Prompting & Domain Fine-Tuning for Financial Vocabulary** — Systematic prompt design, curating JSONL training datasets for financial terminology, running OpenAI fine-tuning jobs, and calculating the cost break-even between few-shot prompting and weight adaptation.

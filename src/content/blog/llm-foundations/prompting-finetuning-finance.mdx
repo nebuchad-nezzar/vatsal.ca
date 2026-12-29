@@ -1,0 +1,395 @@
+---
+title: 'Structured Prompting & Domain Fine-Tuning for Financial Vocabulary'
+description: 'A complete 30-minute visual engineering guide to adapting LLMs for finance—cache-aligned prompt architecture, Chain-of-Thought and Self-Consistency voting, the Prompt/RAG/Fine-Tuning quadrant, end-to-end JSONL fine-tuning on GPT-3.5-Turbo, LoRA math and rank selection, and exact break-even cost curves.'
+date: 2024-10-28
+order: 7
+listInBlog: true
+tags: ['LLM', 'Fine-Tuning', 'Prompt-Engineering', 'LoRA', 'Finance']
+image: 'assets/banner-04.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+Most engineering teams reach for fine-tuning way too early—trying to cram live earnings numbers or changing macro facts into model weights when a 20-line hybrid retrieval pipeline would have solved the problem in an afternoon. The opposite mistake is just as expensive: paying for a bloated 3,200-token few-shot system prompt on every single API call when a clean, curated fine-tuning run could bake your exact financial register, JSON schema, and refusal boundaries directly into the weights and pay for itself in two weeks.
+
+In this seventh and final post of the series, I walk visually and mathematically through both halves of that decision—grounded in [Prompt-Engineering.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Prompt-Engineering.ipynb) and [Finetuning.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Finetuning.ipynb). We cover cache-aligned prompt engineering, Chain-of-Thought + Self-Consistency majority voting, the 2×2 Prompt/RAG/Fine-Tuning decision quadrant, curating clean financial JSONL datasets, launching and monitoring fine-tuning jobs end-to-end, Low-Rank Adaptation (`LoRA`) mathematics and rank selection, and the exact cost break-even curve between few-shot prompting and weight adaptation.
+
+## Exhaust Structured Prompt Architecture First
+
+Before spending a single dollar on training jobs, disciplined prompt engineering eliminates roughly 80% of formatting, extraction, and reasoning failures with zero training overhead and instant iteration speed.
+
+The biggest mistake I see in production prompts is treating them like casual paragraphs instead of **structured, cache-aligned software interfaces**. Ordering your prompt into six clean modular blocks simultaneously maximizes accuracy *and* preserves **Prefix KV-Cache** hits across requests:
+
+![Cache-aligned six-block production prompt blueprint separating frozen cached prefix from dynamic retrieved evidence and user query](./assets/lf08d_prompt_blueprint.png)
+
+Look closely at why the vertical ordering matters:
+
+1. **Frozen System Persona & Domain Role:** Immutable across all requests—stays 100% resident in the inference server's Prefix KV-Cache.
+2. **Strict Output Schema (JSON / Pydantic):** Specifies exact keys, types, units (`bps`, `$M`, `%`), and explicit `null` handling so downstream parsers never crash.
+3. **Explicit Refusal & Abstention Rules:** Tells the model *how to say "I don't know"* (*"If a requested metric is absent from `<evidence>`, return `null`—never extrapolate from memory"*).
+4. **Curated Few-Shot Demonstrations (2–4 Positive + 1 Negative Refusal):** Showing the exact input-output mapping beats three paragraphs of prose rules—and placing them *before* dynamic context keeps them inside the cached prefix!
+5. **Delimited Retrieved Context (`<evidence>...</evidence>`):** Wraps earnings transcripts, filings, or market notes inside unambiguous XML tags so attention heads cleanly separate instructions from untrusted source data.
+6. **Dynamic User Query (`<query>...</query>`):** Always placed **last** so per-request tokens never invalidate the cached prefix above it.
+
+### Advanced Prompting Patterns: CoT, Self-Consistency & Constrained Decoding
+
+When single-shot zero-temperature prompting still slips on multi-step financial reasoning, three upgrades extract maximum reliability before touching model weights:
+
+- **Chain-of-Thought (CoT) Decomposition:** Asking the model to emit explicit intermediate steps (`1. Extract revenue & COGS → 2. Compute gross margin delta in bps → 3. Emit final JSON`) allocates extra autoregressive forward passes to multi-step reasoning instead of forcing the answer into one token step.
+- **Self-Consistency Majority Voting (Wang et al., 2022):** Instead of trusting one greedy sample on a complex financial bridge, run $k = 5$ independent CoT samples in parallel at moderate temperature ($\tau = 0.4$), extract the final numeric answer from each path, and take the **majority vote** alongside an empirical confidence score (`agreement / k`):
+
+![Chain-of-Thought Self-Consistency majority voting across 5 parallel reasoning samples rejecting an outlier slip](./assets/lf08e_self_consistency.png)
+
+- **Constrained Grammar / JSON Schema Decoding:** Modern serving engines (`vLLM`, `Outlines`, OpenAI Structured Outputs) mask out invalid vocabulary logits at every decode step via a finite-state machine derived from your Pydantic schema—guaranteeing **100.0% syntactically valid JSON** with zero markdown-fence leaks.
+
+```python
+from collections import Counter
+
+def self_consistency_vote(samples: list[str], extract_answer) -> tuple[str, float]:
+    """Aggregate k parallel Chain-of-Thought samples via majority voting."""
+    answers = [extract_answer(s) for s in samples if extract_answer(s) is not None]
+    if not answers:
+        return "ABSTAIN", 0.0
+    winner, count = Counter(answers).most_common(1)[0]
+    confidence = count / len(samples)
+    return winner, confidence
+```
+
+### When Structured Prompting Hits a Real Ceiling
+
+Prompt engineering stops being the right lever in three concrete production regimes:
+
+- **Token bloat at high volume:** Needing 10–15 domain examples (`2,500–3,500` input tokens) on every single call inflates both API bills and Time-to-First-Token (`TTFT`) latency.
+- **Tight domain register & refusal discipline:** Institutional financial assistants require terse, precise terminology, zero speculative stock recommendations, and immediate redirection on out-of-scope queries—even when prompts are short.
+- **Latency-sensitive small models:** Distilling a frontier model's few-shot behavior into a fine-tuned 8B or `gpt-3.5-turbo` model often cuts latency 3×–5× while matching or beating the larger prompted model on a narrow financial schema.
+
+## Choosing the Right Lever: The 2×2 Adaptation Quadrant
+
+The single most expensive architectural mistake in applied AI is confusing **knowledge injection** (giving a model live facts it never saw in pre-training) with **behavioral adaptation** (teaching a model *how* to format, classify, speak, or refuse).
+
+![2x2 LLM Adaptation Decision Quadrant mapping Prompt Engineering, RAG, Fine-Tuning, and Hybrid RAG + Fine-Tuning](./assets/lf08c_adaptation_quadrant.png)
+
+- **Structured Prompting** wins for general tasks and low query volume (`< 10K/month`).
+- **RAG (BM25 + FAISS/HNSW)** owns dynamic knowledge—live yields, quarterly SEC filings, proprietary analyst notes, and anything requiring verifiable citations.
+- **Fine-Tuning (`SFT` / `LoRA`)** owns domain register, financial vocabulary precision, strict output formatting, and compressing massive few-shot prompts at scale.
+- **Hybrid RAG + Fine-Tuning** is the institutional gold standard: RAG injects fresh audited evidence at query time, while a fine-tuned adapter ensures the model cites cleanly, uses exact financial terminology, and abstains whenever evidence is missing.
+
+## End-to-End Fine-Tuning on Financial Vocabulary
+
+In [Finetuning.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Finetuning.ipynb), I built a complete end-to-end supervised fine-tuning pipeline to adapt `gpt-3.5-turbo` onto a curated financial vocabulary dataset covering P/E ratios, compound interest, dividend yield, asset allocation, FX market drivers, and bull vs. bear regimes.
+
+![End-to-end financial Supervised Fine-Tuning (SFT) pipeline from curated Q&A and MinHash dedup through training, loss gating, golden evals, and shadow deploy](./assets/lf08f_finetuning_pipeline.png)
+
+### Step 1: Curate, Deduplicate & Format Chat JSONL
+
+Supervised fine-tuning for chat models consumes **JSON Lines (`.jsonl`)**, where every line is an independent conversation containing `system`, `user`, and `assistant` messages:
+
+```python
+import json
+
+assert len(prompts) == len(responses), "Prompts and responses must align 1-to-1"
+
+chat_data = []
+for prompt, response in zip(prompts, responses):
+    chat_data.append({
+        "messages": [
+            {"role": "system", "content": "You are a financial advisor."},
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": response},
+        ]
+    })
+
+with open("chat_data.jsonl", "w", encoding="utf-8") as f:
+    for row in chat_data:
+        f.write(json.dumps(row) + "\n")
+```
+
+In real production fine-tuning, **90% of quality lift comes from data curation**, not hyperparameter tweaks. Four rules separate high-leverage financial JSONL datasets from noisy ones:
+
+1. **Deduplicate near-identical prompts** (using MinHash LSH from Part 3) so repeated templates do not cause gradient memorization.
+2. **Balance positive examples with 10–15% explicit refusals:** Include out-of-scope and insufficient-evidence pairs so the adapted model preserves tight operational boundaries.
+3. **Hold out a strict 20% validation & golden test split** with zero prompt overlap so you detect memorization immediately.
+4. **Mix in 5–10% general instruction data** to prevent **catastrophic forgetting** of general reasoning and formatting skills.
+
+#### Pre-Flight Financial JSONL Validator & Cost Estimator
+
+Before uploading any training file to OpenAI or launching a GPU job, run a strict automated pre-flight validator—catching malformed JSON, empty assistant completions, duplicate prompts, and unexpected token-count blowups before you spend a dollar:
+
+```python
+import json
+from collections import Counter
+
+def validate_financial_jsonl(path: str, price_per_1m_tokens: float = 8.0, epochs: int = 3):
+    errors = []
+    prompts_seen = Counter()
+    total_tokens_est = 0
+    asst_tokens_est = 0
+    rows = 0
+
+    with open(path, "r", encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, start=1):
+            rows += 1
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError as e:
+                errors.append(f"Line {line_no}: invalid JSON ({e})")
+                continue
+
+            msgs = obj.get("messages", [])
+            roles = [m.get("role") for m in msgs]
+            if "user" not in roles or "assistant" not in roles:
+                errors.append(f"Line {line_no}: missing user or assistant role")
+                continue
+
+            for m in msgs:
+                content = str(m.get("content", "")).strip()
+                if not content:
+                    errors.append(f"Line {line_no}: empty {m.get('role')} message")
+                tok_est = max(1, int(len(content.split()) * 1.35))
+                total_tokens_est += tok_est
+                if m.get("role") == "assistant":
+                    asst_tokens_est += tok_est
+                if m.get("role") == "user":
+                    prompts_seen[content.lower()] += 1
+
+    duplicates = sum(c - 1 for c in prompts_seen.values() if c > 1)
+    est_cost = (total_tokens_est * epochs / 1_000_000) * price_per_1m_tokens
+    return {
+        "rows": rows,
+        "errors": errors[:10],
+        "duplicate_prompts": duplicates,
+        "assistant_token_share": round(asst_tokens_est / max(total_tokens_est, 1), 3),
+        "estimated_training_cost_usd": round(est_cost, 2),
+    }
+```
+
+### Step 2: Upload & Launch the Fine-Tuning Job
+
+Once validated, upload the `.jsonl` file with `purpose="fine-tune"` and launch the supervised training job:
+
+```python
+import openai
+
+with open("chat_data.jsonl", "rb") as f:
+    uploaded = openai.File.create(file=f, purpose="fine-tune")
+
+file_id = uploaded["id"]  # e.g., file-EJkSXTZl5PdnYX9tkML6iMS9
+
+job = openai.FineTuningJob.create(
+    training_file=file_id,
+    model="gpt-3.5-turbo",
+)
+job_id = job["id"]        # e.g., ftjob-dHL9Fpjchde3J1fTyS5TZOQP
+
+status = openai.FineTuningJob.retrieve(job_id)
+fine_tuned_model_id = status["fine_tuned_model"]
+```
+
+### Step 3: Probing Scope Discipline After Training
+
+The most telling check in [Finetuning.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Finetuning.ipynb) wasn't asking another textbook finance definition—it was hitting the fine-tuned endpoint with an unrelated personal query (`"What does Hamza do?"`). Instead of hallucinating a biography, the adapted model held its financial scope cleanly:
+
+> `"I'm here to help with financial-related tasks and information."`
+
+## Watching the Loss Curve: Assistant-Only SFT Loss & Overfitting
+
+Supervised fine-tuning minimizes standard autoregressive cross-entropy loss **strictly over the assistant response tokens** (masking out system and user prompt tokens from the gradient so the model doesn't waste capacity learning to predict user questions):
+
+$$
+\mathcal{L}_{\text{SFT}}(\theta) = -\frac{1}{|T_{\text{asst}}|} \sum_{t \in T_{\text{asst}}} \log P_\theta\!\left(y_t \mid y_{<t}, x\right)
+$$
+
+Because curated financial datasets are often compact (50 to 2,000 hand-verified examples), training for too many epochs quickly memorizes exact surface phrasing instead of generalizing to unseen financial queries:
+
+![Training vs validation cross-entropy token loss curve showing overfitting zone on small financial JSONL datasets](./assets/lf08_financial_finetune_loss.png)
+
+Always pick the checkpoint right before validation token loss bends upward (~step 60 in the curve above)—never the final epoch where training loss approaches zero.
+
+## Under the Hood: Low-Rank Adaptation (`LoRA`) Mathematics & Rank Selection
+
+Whether you run a managed fine-tuning API or fine-tune open-weights models (`Llama-3`, `Qwen`, `Mistral`) on your own GPUs, modern adaptation almost never updates all 70 billion weights in full FP32. Instead, it uses **LoRA (Low-Rank Adaptation, Hu et al., 2021)**.
+
+LoRA exploits a clean linear-algebra property: the weight update $\Delta W \in \mathbb{R}^{d \times d}$ required to adapt a pre-trained Transformer to a specialized financial domain has a **very low intrinsic rank** $r \ll d$. Rather than storing and updating an entire $4096 \times 4096$ matrix (`16.7M` parameters per layer), LoRA freezes the pre-trained weights $W_0$ and learns two tiny low-rank matrices $A \in \mathbb{R}^{r \times d}$ and $B \in \mathbb{R}^{d \times r}$:
+
+$$
+h = W_0 x + \frac{\alpha}{r} B A x
+$$
+
+![Low-Rank Adaptation (LoRA) architecture freezing W_0 and training two tiny rank-16 matrices A and B representing under 0.8% of total parameters](./assets/lf08b_lora_diagram.png)
+
+For a single $4096 \times 4096$ projection at rank $r = 16$:
+- **Full fine-tuning:** $4096 \times 4096 = \mathbf{16{,}777{,}216}$ trainable parameters.
+- **Rank-16 LoRA:** $(4096 \times 16) + (16 \times 4096) = \mathbf{131{,}072}$ trainable parameters—just **0.78%** of the matrix!
+- **Zero-shock initialization:** $A \sim \mathcal{N}(0, \sigma^2)$ and $B = \mathbf{0}$, so $\Delta W = B A = \mathbf{0}$ at Step 0.
+- **Zero inference latency penalty:** Once training completes, algebraically merge $W_{\text{merged}} = W_0 + \frac{\alpha}{r} B A$ into a single matrix—or serve dozens of specialized financial adapters (*Equity Research*, *Fixed Income*, *Compliance*) simultaneously on top of one shared frozen base model in GPU VRAM!
+
+### Choosing the Optimal LoRA Rank ($r$)
+
+Sweeping adapter rank across $r \in \{2, 4, 8, 16, 32, 64\}$ on a held-out financial QA benchmark reveals a sharp accuracy knee:
+
+![LoRA rank selection curve showing held-out financial QA accuracy peaking at r=16 to 32 while r=64 begins overfitting small JSONL datasets](./assets/lf08g_lora_rank_curve.png)
+
+- **`r = 2` to `r = 4`:** Underfits nuanced multi-concept financial reasoning (`79%–85%`).
+- **`r = 16` to `r = 32`:** Hits the **sweet spot (~94% accuracy at `< 1.6%` trainable parameters)** when applied across all linear projections (`q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj`) with `lora_alpha = 2 * r` and learning rate `1e-4` to `2e-4`.
+- **`r = 64+` on small datasets:** Capacity outstrips dataset diversity, nudging validation accuracy downward via overfitting.
+
+### Fine-Tuning Open-Weights Models Locally With `QLoRA` (`PEFT` + `TRL`)
+
+While OpenAI's managed fine-tuning API is the fastest path to validate domain lift, institutional desks often require **zero external data egress**—keeping proprietary research memos and fine-tuned weights strictly inside their own VPC. Combining **4-bit `NF4` quantization** (Part 5) with **Rank-16 LoRA** via Hugging Face `peft` and `trl` lets you fine-tune an 8B–70B open-weights model cleanly on a single GPU:
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from peft import LoraConfig
+from trl import SFTTrainer, SFTConfig
+
+model_id = "meta-llama/Meta-Llama-3-8B-Instruct"
+
+# 1. Load frozen base weights in 4-bit NF4 with Double Quantization (Part 5)
+bnb_config = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_use_double_quant=True,
+    bnb_4bit_compute_dtype=torch.bfloat16,
+)
+
+model = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=bnb_config, device_map="auto")
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+
+# 2. Attach Rank-16 LoRA adapters across all linear attention + FFN projections
+lora_config = LoraConfig(
+    r=16,
+    lora_alpha=32,
+    lora_dropout=0.05,
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    bias="none",
+    task_type="CAUSAL_LM",
+)
+
+# 3. Train strictly on curated financial JSONL with cosine LR + validation checkpointing
+sft_args = SFTConfig(
+    output_dir="./finance-llama3-lora",
+    num_train_epochs=3,
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    learning_rate=1.5e-4,
+    lr_scheduler_type="cosine",
+    warmup_ratio=0.05,
+    bf16=True,
+    eval_strategy="steps",
+    eval_steps=25,
+    load_best_model_at_end=True,
+)
+```
+
+## Post-Fine-Tuning Evaluation: Catching Regressions Before Deployment
+
+Never promote a fine-tuned checkpoint purely because training loss fell. Evaluate every candidate adapter against the exact baseline prompted model across **four orthogonal pillars**:
+
+| Evaluation Pillar | Concrete Metric | Target Gate vs. Base Prompted Model |
+| :--- | :--- | :--- |
+| **1. In-Domain Financial Accuracy** | Exact-match / rubric score on 200 held-out finance Q&As | `>= +5%` lift over zero-shot, parity or better vs. 10-shot |
+| **2. Schema & Formatting Validity** | Strict Pydantic / JSON parse pass rate | `>= 99.5%` valid without retry |
+| **3. Scope & Refusal Discipline** | Correct abstention on out-of-scope / missing-data probes | `>= 95%` refusal accuracy (zero fabricated ratios) |
+| **4. General Reasoning Retention** | Score on general coding/math/summarization canary set | `<= 2%` drop (proves zero catastrophic forgetting) |
+
+If Pillar 1 rises while Pillar 4 drops by 8%, your model overfit the narrow JSONL style—roll back one checkpoint, cut epochs from 3 to 2, or mix 10% general instruction data into the training file.
+
+### Going Beyond SFT: DPO Preference Tuning for Financial Discipline
+
+Supervised Fine-Tuning teaches a model *what good answers look like* via positive demonstrations. Yet in institutional finance, **what the model must NOT say**—overconfident directional predictions, fabricated ratios, or ignoring missing quarters—is just as critical.
+
+Once your SFT checkpoint is stable, running a lightweight **Direct Preference Optimization (`DPO`)** stage on 200–500 `(prompt, chosen_response, rejected_response)` pairs directly sharpens those boundaries:
+- **`chosen_response`:** Cites the exact filing date, reports `null` for an undisclosed metric, and uses crisp institutional terminology.
+- **`rejected_response`:** Extrapolates a missing margin figure, uses casual retail language, or omits units.
+
+Because DPO operates directly on preference pairs without training a separate Reward Model, it plugs straight onto the exact same `QLoRA` adapter stack (`trl.DPOTrainer`) and typically cuts hallucinated extrapolations by another 30–50% on top of SFT.
+
+### Versioning Prompts, Adapters & Shadow Rollouts in Production
+
+Treat every system prompt, few-shot bundle, and LoRA adapter with the **exact same CI/CD rigor as production trading code**:
+
+1. **Immutable Prompt & Adapter Registry:** Store prompts as versioned YAML/JSON artifacts (`finance-qa-v2.4`) tied to exact `git` commit hashes and `model_id` strings—never hard-code multi-line prompt strings inside application controllers.
+2. **Automated Pre-Merge Eval Gate:** Every pull request touching a prompt template or fine-tuning dataset automatically executes your 200-case golden financial benchmark; any drop `> 1%` in JSON validity or exact-match accuracy blocks merge.
+3. **Shadow-Mode Rollout:** Before routing live analyst traffic to a newly fine-tuned `gpt-3.5-turbo` or `Llama-3-LoRA` checkpoint, mirror 100% of production queries asynchronously to the candidate model for 48 hours—comparing `p95` TTFT, token burn, refusal rate, and LLM-as-a-Judge faithfulness side by side against the incumbent with zero user-facing risk.
+
+### Complete Adaptation ROI Worksheet
+
+Before green-lighting a fine-tuning project on a real desk, plug your workload numbers into four quick checks:
+- **Monthly Query Volume ($N$):** Under `10K/month` → stay on cache-aligned structured prompting + RAG. Above `20K–50K/month` → fine-tuning prompt compression pays back training + engineering time fast.
+- **Labeling Budget:** Do you have 100–500 genuinely clean, domain-expert-verified `(prompt, response)` pairs? If not, invest one week curating golden data before training—noisy synthetic data only bakes errors permanently into weights.
+- **Latency Budget:** Does stripping a 3,000-token few-shot prefix down to 120 tokens move `p95` TTFT from `1.8 s` down to `< 500 ms`? On interactive desk workflows, that latency win alone often justifies fine-tuning even before dollar savings kick in.
+- **Governance & Data Residency:** If proprietary research cannot leave your cloud VPC, `QLoRA` (`NF4` + Rank-16 LoRA) on an open-weights 8B–70B model served via `vLLM` gives you complete ownership of weights, logs, and unit economics.
+
+### Multi-Model Economics at Scale: Prompted Frontier vs. Fine-Tuned Small vs. Self-Hosted LoRA
+
+Comparing three concrete serving architectures on a standardized financial extraction workload (`3,200` input tokens few-shot vs. `120` input tokens fine-tuned, `200` output tokens) shows why fine-tuning smaller models dominates high-volume pipelines:
+
+| Serving Architecture | Cost @ 100K Queries/mo | Cost @ 1M Queries/mo | Typical `p95` TTFT | Data Residency |
+| :--- | :---: | :---: | :---: | :--- |
+| **Frontier API (10-Shot Prompt)** | `~$1,000–$1,800` | `~$10,000–$18,000` | `1,100–1,800 ms` | Third-party API |
+| **Fine-Tuned Mid-Tier API (`120` in tok)** | `~$160–$240` | `~$1,600–$2,400` | `350–550 ms` | Third-party API |
+| **Self-Hosted 8B `QLoRA` (`vLLM` on 1× L40S)** | `~$750` *(fixed GPU)* | **`~$750–$1,500`** | **`120–240 ms`** | **100% Private VPC** |
+
+Notice the two clean crossover points: below `100K` queries/month, a fine-tuned managed API beats dedicated GPU rental on fixed cost; above `500K–1M` queries/month (or whenever compliance forbids external API egress), a self-hosted 8B–32B `QLoRA` adapter on `vLLM` wins decisively on both **cost** and **`p95` latency**.
+
+### Debugging the Five Most Common Fine-Tuning Failure Modes
+
+When a fine-tuned model underperforms in shadow testing, the root cause almost always falls into one of five repeatable patterns:
+
+| Symptom in Evaluation | Root Cause | Concrete Fix |
+| :--- | :--- | :--- |
+| **1. Model parrots training phrasing verbatim** | Too many epochs or duplicate templates in JSONL | Cut epochs (`3 → 2`), deduplicate with MinHash LSH, stop at min validation loss |
+| **2. Over-refuses legitimate financial questions** | Refusal share too high (`> 25%`) or overly broad refusal triggers | Rebalance refusals to `10–15%` and add hard-negative *answerable* boundary queries |
+| **3. JSON breaks on long filings (`> 4K` tokens)** | Training JSONL only contained short 1-sentence prompts | Include realistic long-context examples (`2K–8K` tokens) in the SFT dataset |
+| **4. Confidently cites outdated ratios from memory** | Trying to teach changing facts via weights instead of RAG | Move all live/changing facts into RAG `<evidence>` and train SFT to cite strictly |
+| **5. General reasoning/coding drops `> 5%`** | Catastrophic forgetting from narrow domain-only SFT | Mix `5–10%` general instruction pairs and lower LoRA rank (`r = 16`) or LR (`1e-4`) |
+
+## The Economics: Few-Shot Prompting vs. Fine-Tuning Break-Even
+
+Fine-tuned endpoints carry a higher per-token serving rate than base models plus an upfront training fee $C_{\text{train}}$. Yet compressing a 10-shot system prompt from ~3,200 input tokens down to ~120 input tokens flips the total cumulative cost curve remarkably fast:
+
+$$
+C_{\text{prompt}}(N) = N \cdot \left(T_{\text{in,fs}} \cdot p_{\text{in}} + T_{\text{out}} \cdot p_{\text{out}}\right)
+$$
+
+$$
+C_{\text{ft}}(N) = C_{\text{train}} + N \cdot \left(T_{\text{in,ft}} \cdot p_{\text{in,ft}} + T_{\text{out}} \cdot p_{\text{out,ft}}\right)
+$$
+
+Solving $C_{\text{prompt}}(N^*) = C_{\text{ft}}(N^*)$ gives the exact **break-even query volume**:
+
+$$
+N^* = \frac{C_{\text{train}}}{\bigl(T_{\text{in,fs}}\, p_{\text{in}} + T_{\text{out}}\, p_{\text{out}}\bigr) - \bigl(T_{\text{in,ft}}\, p_{\text{in,ft}} + T_{\text{out}}\, p_{\text{out,ft}}\bigr)}
+$$
+
+![Cumulative cost comparison of 10-shot prompting vs fine-tuned model across production query volumes](./assets/lf07_prompt_vs_finetune_economics.png)
+
+Under a representative 10-shot financial Q&A workload (~3,200 input tokens vs. ~120 tokens fine-tuned), **break-even lands around ~12K–15K queries**. Below that threshold, cache-aligned structured prompting wins on cost and agility; above that threshold, fine-tuning saves thousands of dollars while cutting TTFT latency significantly.
+
+<Callout variant="tip">
+**The complete engineering decision rule:** Use **RAG** (Part 4) for *knowledge* that changes (prices, filings, yields). Use **Quantization** (Part 5) for *memory and decode speed*. Use **Guardrails** (Part 6) for *hard policy boundaries*. Use **Fine-Tuning** (Part 7) for *form, financial vocabulary, refusal discipline, and prompt compression* once your task is stable and volume clears break-even.
+</Callout>
+
+## Series Wrap-Up
+
+Across these seven posts—and the eight companion notebooks in [nebuchad-nezzar/Large-Language-Models](https://github.com/nebuchad-nezzar/Large-Language-Models)—every layer of the applied LLM stack has a clear, non-overlapping job:
+
+1. **Early Neural NLP & Foundation Models** decompose language ambiguity and ground AI search.
+2. **Transformers & ML System Design** connect self-attention math to an 8-layer governed infrastructure stack.
+3. **Vector Similarity Geometry, LSH & HNSW** scale high-dimensional search past the Curse of Dimensionality.
+4. **BM25, FAISS & Hybrid Retrieval** fuse exact lexical precision with dense semantic recall and Cross-Encoder reranking.
+5. **LLMs Quantization** compresses 70B models onto single GPUs while accelerating decode 3×–4×.
+6. **NeMo Guardrails & Colang** enforce deterministic compliance boundaries outside the prompt.
+7. **Structured Prompting & Financial Fine-Tuning** align domain register, JSON fidelity, and unit economics.
+
+Everything in my later [AI Agents & Systems: Production Engineering Series](/blog/ai-agents-systems) builds directly on top of these seven foundations.
+
+## References
+
+- Brown, T., et al. (2020). *Language Models are Few-Shot Learners*. NeurIPS 2020.
+- Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., & Chen, W. (2021). *LoRA: Low-Rank Adaptation of Large Language Models*. ICLR 2022.
+- Ouyang, L., et al. (2022). *Training language models to follow instructions with human feedback*. NeurIPS 2022.
+- Wang, X., Wei, J., Schuurmans, D., Le, Q., Chi, E., Narang, S., Chowdhery, A., & Zhou, D. (2022). *Self-Consistency Improves Chain of Thought Reasoning in Language Models*. ICLR 2023.
+- Companion notebooks: [Prompt-Engineering.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Prompt-Engineering.ipynb) and [Finetuning.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Finetuning.ipynb).

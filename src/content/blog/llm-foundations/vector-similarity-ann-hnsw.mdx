@@ -1,0 +1,383 @@
+---
+title: 'Vector Similarity Geometry, Approximate Nearest Neighbors, LSH & HNSW'
+description: 'A first-principles guide to high-dimensional vector search: Euclidean vs. Cosine similarity, six additional geometric metrics, the Curse of Dimensionality, Locality Sensitive Hashing (LSH), and Hierarchical Navigable Small World (HNSW) graphs.'
+date: 2024-10-12
+order: 3
+listInBlog: true
+tags: ['LLM', 'Vector-Search', 'ANN', 'LSH', 'HNSW', 'Similarity-Metrics']
+image: 'assets/banner-03-ann.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+Once a Transformer encoder maps a million financial filings, earnings transcripts, or research notes into 768-dimensional vectors, the hardest part of retrieval is no longer neural modeling—it is **high-dimensional geometry and graph algorithms**.
+
+Pick the wrong similarity metric and a verbose 40-page boilerplate appendix will outrank a crisp two-sentence earnings revision. Rely on exact nearest-neighbor search trees like KD-Trees or Ball-Trees in 768 dimensions and the **Curse of Dimensionality** degrades query speed straight back to an $O(N \cdot d)$ brute-force scan—taking tens of milliseconds per query and collapsing under concurrent traffic.
+
+In this third post of the series—bridging Transformer embeddings (Part 2) and full BM25/FAISS retrieval systems (Part 4)—I break down the exact geometry of vector similarity across **Euclidean Distance**, **Cosine Similarity**, and **six additional distance/similarity families**, derive why exact search fails at high $d$, and build **Locality Sensitive Hashing (LSH)** and **Hierarchical Navigable Small World (HNSW)** graphs from first principles.
+
+## Euclidean Distance vs. Cosine Similarity vs. Dot Product
+
+Every vector database asks you to choose a distance function at index creation time. That choice is not cosmetic—it defines the geometry of relevance across your entire corpus.
+
+### Euclidean Distance ($L_2$)
+
+Euclidean distance measures the straight-line geometric distance between two vectors $\mathbf{u}, \mathbf{v} \in \mathbb{R}^d$:
+
+$$
+d_{L_2}(\mathbf{u}, \mathbf{v}) = \|\mathbf{u} - \mathbf{v}\|_2 = \sqrt{\sum_{i=1}^{d} (u_i - v_i)^2}
+$$
+
+In practice, search engines omit the monotonic square root and compare squared $L_2$ distance $\|\mathbf{u} - \mathbf{v}\|_2^2$ to save CPU cycles. Euclidean distance cares about **both direction and magnitude**. If two vectors point in the exact same semantic direction, doubling the norm of one vector pushes them far apart in $L_2$.
+
+### Cosine Similarity
+
+Cosine similarity strips out magnitude completely and measures only the **angle $\theta$** between two vectors:
+
+$$
+\text{sim}_{\cos}(\mathbf{u}, \mathbf{v}) = \frac{\mathbf{u} \cdot \mathbf{v}}{\|\mathbf{u}\|_2 \, \|\mathbf{v}\|_2} = \cos(\theta) \in [-1, 1]
+$$
+
+Cosine distance is simply $1 - \cos(\theta)$. A 50-word analyst flash note and a 1,500-word quarterly report covering the exact same thesis can point in the same direction in embedding space; Cosine similarity recognizes them as near-identical (`~1.0`) even when their raw norms differ.
+
+### Dot Product (Inner Product / MIPS)
+
+The raw inner product $\mathbf{u} \cdot \mathbf{v} = \|\mathbf{u}\|_2 \|\mathbf{v}\|_2 \cos(\theta)$ rewards **both** directional alignment and vector magnitude. That is deliberate in architectures like **Dense Passage Retrieval (DPR)** or recommendation engines where vector norm encodes document popularity, confidence, or entity weight.
+
+![Side-by-side comparison of Euclidean L2 distance, Cosine similarity, and Dot Product under vector length scaling](./assets/lf03a_euclidean_vs_cosine.png)
+
+Look at the left panel above: **Doc A** sits on the exact same semantic ray as the query (`cos = 1.00`), simply twice as long (`L2 = 2.46`). **Doc B** points in a different semantic direction (`cos = 0.80`), yet sits geometrically closer in straight-line Euclidean space (`L2 = 1.43`). Under raw $L_2$, Doc B wrongly beats Doc A.
+
+### The Unifying Identity on the Unit Hypersphere
+
+When you L2-normalize every embedding at ingestion time ($\|\hat{\mathbf{u}}\|_2 = \|\hat{\mathbf{v}}\|_2 = 1$), all three metrics become **mathematically equivalent in ranking order**:
+
+$$
+\|\hat{\mathbf{u}} - \hat{\mathbf{v}}\|_2^2 = \|\hat{\mathbf{u}}\|_2^2 + \|\hat{\mathbf{v}}\|_2^2 - 2(\hat{\mathbf{u}} \cdot \hat{\mathbf{v}}) = 2\bigl(1 - \cos(\theta)\bigr)
+$$
+
+That identity is why production vector indexes (FAISS `IndexFlatIP`, Qdrant, pgvector) normalize vectors once at write time and run pure inner-product SIMD kernels at query time—getting exact Cosine ranking at maximum hardware throughput.
+
+## Beyond Euclidean & Cosine: Six Additional Similarity Geometries
+
+Real-world retrieval, quantitative feature engineering, and quantized vector stores routinely go beyond $L_2$ and Cosine. Each metric imposes a fundamentally different **unit ball** (set of points at equal distance from the origin) and solves a specific structural problem:
+
+![Six geometric distance and similarity metrics: Manhattan L1, Minkowski Lp unit balls, Chebyshev L-infinity, Mahalanobis ellipses, Jaccard overlap, and Hamming binary compression](./assets/lf03b_five_similarity_metrics.png)
+
+### Manhattan Distance ($L_1$ / Taxicab Norm)
+
+$$
+d_{L_1}(\mathbf{u}, \mathbf{v}) = \sum_{i=1}^{d} |u_i - v_i|
+$$
+
+Instead of squaring coordinate differences (which makes $L_2$ hypersensitive to a single outlier dimension), $L_1$ sums absolute differences linearly. Its unit ball is a diamond (cross-polytope). In very high-dimensional sparse feature spaces, Aggarwal et al. showed that **$L_1$ preserves relative distance contrast noticeably better than $L_2$** and is far more robust to corrupted or heavy-tailed features.
+
+### Minkowski Distance ($L_p$ Family)
+
+$$
+d_{L_p}(\mathbf{u}, \mathbf{v}) = \left(\sum_{i=1}^{d} |u_i - v_i|^p\right)^{1/p}
+$$
+
+Minkowski generalizes the entire $L_p$ norm family via a single exponent $p$: $p = 1$ recovers Manhattan, $p = 2$ recovers Euclidean, $p \to \infty$ recovers Chebyshev, and **fractional norms ($0 < p < 1$)** bend the unit ball inward into a non-convex star that further resists high-dimensional distance concentration.
+
+### Chebyshev Distance ($L_\infty$ / Chessboard Norm)
+
+$$
+d_{L_\infty}(\mathbf{u}, \mathbf{v}) = \max_{1 \le i \le d} |u_i - v_i|
+$$
+
+Chebyshev distance cares *only* about the single worst-case coordinate mismatch. Its unit ball is a hypercube. In quantitative risk and constraint-satisfaction search—where exceeding a tolerance on *any single factor exposure* disqualifies a candidate portfolio—$L_\infty$ is the exact mathematical tool.
+
+### Mahalanobis Distance (Covariance-Normalized Geometry)
+
+$$
+d_M(\mathbf{u}, \mathbf{v}) = \sqrt{(\mathbf{u} - \mathbf{v})^\top \Sigma^{-1} (\mathbf{u} - \mathbf{v})}
+$$
+
+Euclidean distance assumes all dimensions are independent and share identical variance. Real embedding and financial factor dimensions are heavily correlated and scaled differently. Mahalanobis distance whitens the space using the inverse covariance matrix $\Sigma^{-1}$, warping the circular $L_2$ contour into a **correlation-aligned ellipse**. A move along a noisy high-variance direction is penalized far less than an equivalent move perpendicular to the data manifold.
+
+### Jaccard Similarity (Sparse Sets & Document Shingles)
+
+$$
+J(A, B) = \frac{|A \cap B|}{|A \cup B|} \in [0, 1]
+$$
+
+When documents are represented as sparse sets of $k$-shingles, n-grams, or extracted entity tags rather than dense float arrays, Jaccard measures exact set overlap. It is the backbone of **near-duplicate detection** across web crawls and SEC filing deduplication (paired with MinHash LSH to compare millions of documents in sub-linear time).
+
+### Hamming Distance (Binary Quantized Vectors)
+
+$$
+d_H(\mathbf{u}, \mathbf{v}) = \sum_{i=1}^{d} \mathbb{1}[u_i \ne v_i]
+$$
+
+By quantizing each float32 embedding coordinate to a single sign bit (`+1 → 1`, `-1 → 0`), a 768-dimensional vector shrinks from **3,072 bytes down to 96 bytes**—a **32× memory reduction**. Even better, modern x86/ARM CPUs compute Hamming distance in a handful of clock cycles using hardware `XOR` + `POPCNT` instructions, making binary Hamming a brutally fast first-stage candidate filter before FP32 reranking.
+
+### Quick Metric Selection Guide
+
+| Metric | Scale Invariant? | Best Used When |
+| :--- | :--- | :--- |
+| **Cosine** | Yes | Dense text embeddings of varying document lengths |
+| **Dot Product** | No | Normalized vectors (SIMD fastest) or DPR / popularity-weighted embeddings |
+| **Euclidean ($L_2$)** | No | Spatial coordinates, image descriptors, or unit-normalized vectors |
+| **Manhattan ($L_1$)** | No | High-dimensional sparse/noisy features sensitive to outliers |
+| **Chebyshev ($L_\infty$)** | No | Worst-case tolerance checks (risk limits, bounding boxes) |
+| **Mahalanobis** | Covariance-scaled | Correlated quantitative factors & anomaly detection |
+| **Jaccard** | Set-based | Near-duplicate document detection & sparse tag/shingle overlap |
+| **Hamming** | Bit-level | Binary-quantized billion-scale first-stage retrieval |
+
+## The Curse of Dimensionality & Why Approximate Nearest Neighbors (ANN) Exists
+
+In 2D or 3D space, spatial partitioning trees (**KD-Trees**, **R-Trees**, **Ball-Trees**) find exact nearest neighbors in $O(\log N)$ time by pruning entire branches that cannot intersect the query hypersphere.
+
+In 768 or 1,536 dimensions, those exact trees collapse completely. As dimension $d$ grows, the volume of a hypercube concentrates almost entirely in its thin outer corners, and the relative gap between the nearest point $d_{\min}$ and the farthest point $d_{\max}$ shrinks toward zero:
+
+$$
+\lim_{d \to \infty} \frac{d_{\max} - d_{\min}}{d_{\min}} \to 0
+$$
+
+Because almost every branch bounding box intersects the query hypersphere, a KD-Tree ends up visiting virtually every leaf node—running *slower* than a contiguous SIMD brute-force scan!
+
+![Curse of Dimensionality distance concentration curve and ANN Recall@10 vs Queries-per-Second Pareto frontier across HNSW, IVF, LSH, and Brute Force](./assets/lf03c_ann_curse_pareto.png)
+
+**Approximate Nearest Neighbors (ANN)** breaks this wall with a simple, pragmatic trade-off: instead of paying 50 ms to guarantee 100.0% exact recall, accept **95–99% Recall@10** and get **100× higher throughput** (under 1–2 ms per query on 1M+ vectors). Three algorithmic families power almost all modern ANN engines:
+
+1. **Partition-based (IVF / Voronoi clustering):** Covered in detail in Part 4 with FAISS `IndexIVFFlat` and Product Quantization.
+2. **Hash-based (Locality Sensitive Hashing — LSH):** Maps similar vectors into the same hash bucket with high probability.
+3. **Graph-based (Hierarchical Navigable Small World — HNSW):** Builds a multi-layer proximity graph navigated in $O(\log N)$ greedy hops.
+
+## Locality Sensitive Hashing (LSH) From First Principles
+
+Conventional cryptographic hashes (`SHA-256`) are designed to **destroy** locality—changing one bit flips ~50% of the output hash. **Locality Sensitive Hashing (LSH)** flips that objective completely: it designs randomized hash functions $h(\cdot)$ such that **closer points collide in the same bucket with higher probability** than distant points.
+
+### Random Hyperplane LSH (SimHash for Cosine Similarity)
+
+For Cosine similarity, generate $k$ random unit normal vectors $\mathbf{r}_1, \dots, \mathbf{r}_k \sim \mathcal{N}(0, I_d)$. Each vector defines a hyperplane passing through the origin, and each hash bit records which side of the plane vector $\mathbf{x}$ falls on:
+
+$$
+h_j(\mathbf{x}) = \begin{cases} 1 & \text{if } \mathbf{r}_j \cdot \mathbf{x} \ge 0 \\ 0 & \text{if } \mathbf{r}_j \cdot \mathbf{x} < 0 \end{cases}
+$$
+
+Two vectors $\mathbf{u}, \mathbf{v}$ separated by angle $\theta$ land on the same side of a random hyperplane with exact geometric probability:
+
+$$
+P\bigl(h_j(\mathbf{u}) = h_j(\mathbf{v})\bigr) = 1 - \frac{\theta}{\pi}
+$$
+
+### Multi-Table Amplification: The AND-OR S-Curve
+
+A single hyperplane ($k = 1$) is far too coarse—even orthogonal vectors collide 50% of the time. Stacking $k$ hyperplanes into one $k$-bit signature (**AND** construction) requires all $k$ bits to match, dropping collision probability to $s^k$ (high precision, low recall). Repeating that across $L$ independent hash tables (**OR** construction) retrieves any candidate that collides in *at least one* table:
+
+$$
+P(\text{candidate retrieved}) = 1 - \bigl(1 - s^k\bigr)^L
+$$
+
+![Locality Sensitive Hashing random hyperplane space partitioning and multi-table AND-OR S-curve amplification](./assets/lf03d_lsh_hyperplanes.png)
+
+Look at the S-curve on the right: tuning $(k, L)$ turns a flat linear probability into a **sharp step function** centered around threshold $s^* \approx (1/L)^{1/k}$. Pairs above the similarity threshold collide with near-100% probability; dissimilar pairs are rejected in $O(1)$ hash lookup time.
+
+Here is a clean, minimal SimHash LSH index from scratch in NumPy:
+
+```python
+import numpy as np
+from collections import defaultdict
+
+class RandomHyperplaneLSH:
+    def __init__(self, dim: int, num_bits: int = 8, num_tables: int = 16, seed: int = 42):
+        rng = np.random.default_rng(seed)
+        self.num_tables = num_tables
+        # L independent sets of k random hyperplanes: [L, k, dim]
+        self.planes = rng.standard_normal((num_tables, num_bits, dim))
+        self.tables = [defaultdict(list) for _ in range(num_tables)]
+        self.vectors = []
+
+    def _hash(self, vec: np.ndarray, table_idx: int) -> tuple:
+        bits = (self.planes[table_idx] @ vec >= 0).astype(np.uint8)
+        return tuple(bits.tolist())
+
+    def add(self, vec: np.ndarray) -> int:
+        vec_id = len(self.vectors)
+        self.vectors.append(vec)
+        for t in range(self.num_tables):
+            self.tables[t][self._hash(vec, t)].append(vec_id)
+        return vec_id
+
+    def query(self, q: np.ndarray, top_k: int = 5):
+        candidates = set()
+        for t in range(self.num_tables):
+            candidates.update(self.tables[t].get(self._hash(q, t), []))
+        if not candidates:
+            return []
+        q_norm = q / (np.linalg.norm(q) + 1e-12)
+        scored = []
+        for cid in candidates:
+            v = self.vectors[cid]
+            sim = float(np.dot(q_norm, v / (np.linalg.norm(v) + 1e-12)))
+            scored.append((sim, cid))
+        scored.sort(reverse=True)
+        return scored[:top_k]
+```
+
+**Where LSH shines—and where it falls short:** LSH is data-independent (zero training step, trivial streaming inserts) and excels at **MinHash near-duplicate detection**. However, to hit 95%+ recall on dense 768-D semantic embeddings, LSH requires dozens of hash tables ($L = 50+$), inflating RAM overhead and falling well behind graph-based indexes on the Recall-vs-QPS Pareto frontier.
+
+### MinHash LSH: Fast Jaccard Near-Duplicate Detection at Web Scale
+
+While Random Hyperplane SimHash approximates **Cosine similarity**, **MinHash LSH** approximates **Jaccard similarity** over sparse document shingles—the exact algorithm used to deduplicate millions of SEC filings, earnings wire syndications, and LLM pre-training crawls before indexing.
+
+The trick is extraordinarily elegant: apply $K$ independent random hash permutations $h_1, \dots, h_K$ to every shingle in document $A$, and record only the **minimum hash value** for each permutation:
+
+$$
+\text{sig}(A) = \Bigl[\min_{x \in A} h_1(x),\; \min_{x \in A} h_2(x),\; \dots,\; \min_{x \in A} h_K(x)\Bigr]
+$$
+
+By symmetry of random permutations, the exact probability that two documents share the same minimum hash under permutation $h_i$ equals their true Jaccard similarity:
+
+$$
+P\bigl(\min_{x \in A} h_i(x) = \min_{y \in B} h_i(y)\bigr) = \frac{|A \cap B|}{|A \cup B|} = J(A, B)
+$$
+
+Here is a clean 20-line MinHash implementation in Python:
+
+```python
+import hashlib
+
+def minhash_signature(shingles: set[str], num_hashes: int = 64) -> list[int]:
+    sig = []
+    for seed in range(num_hashes):
+        min_val = min(
+            int(hashlib.blake2b(f"{seed}:{s}".encode(), digest_size=8).hexdigest(), 16)
+            for s in shingles
+        )
+        sig.append(min_val)
+    return sig
+
+def approx_jaccard(sig_a: list[int], sig_b: list[int]) -> float:
+    return sum(a == b for a, b in zip(sig_a, sig_b)) / len(sig_a)
+```
+
+Split that 64-integer signature into $b = 16$ bands of $r = 4$ rows each, hash each band into a bucket, and any two documents sharing at least one band collide with S-curve probability $1 - (1 - J^r)^b$—deduplicating millions of filings in linear time instead of $O(N^2)$ pairwise comparisons!
+
+## Product Quantization (PQ): Compressing Vectors by 384×
+
+Before we dive into HNSW, there is one memory-compression technique that every large-scale ANN index (both `IVF-PQ` and `HNSW-PQ`) relies on when raw FP32 embeddings stop fitting in RAM: **Product Quantization (PQ)**.
+
+A single 768-dimensional FP32 vector takes $768 \times 4 = \mathbf{3{,}072\text{ bytes}}$. For 100 million chunks, raw vectors alone consume **307 GB of RAM**. Product Quantization breaks that wall in three clean steps:
+
+1. **Slice the vector into $M$ contiguous subspaces:** Split each 768-D vector into $M = 8$ sub-vectors of `96` dimensions each (`8 × 96 = 768`).
+2. **Run $k$-means ($K = 256$ centroids) independently inside each subspace:** Every 96-D sub-vector is replaced by the **1-byte ID (`0–255`)** of its nearest centroid in that subspace.
+3. **Store only the $M$ centroid IDs:** The entire 3,072-byte vector shrinks to **8 bytes**—a **384× memory compression**!
+
+![Product Quantization (PQ) compressing a 768-D FP32 vector from 3,072 bytes down to an 8-byte subspace centroid code](./assets/lf03f_pq_compression.png)
+
+### Asymmetric Distance Computation (ADC)
+
+At query time, PQ does not even have to decompress database vectors back to FP32! Instead, it slices the incoming query $\mathbf{q}$ into the same $M$ sub-vectors, pre-computes a tiny $M \times 256$ **distance lookup table** between each query sub-vector and all 256 centroids of that subspace, and then computes the approximate squared Euclidean distance to any compressed database vector $\mathbf{c} = [c_1, \dots, c_M]$ using just **$M$ table lookups and additions**:
+
+$$
+\hat{d}^2(\mathbf{q}, \mathbf{c}) = \sum_{m=1}^{M} \bigl\|\mathbf{q}^{(m)} - \boldsymbol{\mu}_{m,\, c_m}\bigr\|_2^2
+$$
+
+Because $M = 8$ table lookups fit inside L1 CPU cache, ADC scans millions of compressed vectors in milliseconds—and you can always re-score the top 100 candidates using exact FP32 vectors stored on disk for near-100% final accuracy.
+
+## Hierarchical Navigable Small World (HNSW) Graphs
+
+Today, **HNSW** (Malkov & Yashunin, 2018) is the dominant default index inside Qdrant, Weaviate, Milvus, pgvector, Pinecone, and FAISS `IndexHNSWFlat`—consistently sitting at the top-right corner of the Recall-vs-QPS Pareto curve.
+
+The core intuition combines two classic ideas:
+
+1. **Small-World Networks (Six Degrees of Separation):** A proximity graph containing mostly short local edges plus a small fraction of long-range "bridge" edges allows greedy routing to cross millions of nodes in very few hops.
+2. **Skip-List Hierarchy:** Instead of mixing long-range and short-range links in one flat graph (where greedy search gets trapped checking high-degree hubs), HNSW separates links by scale across **exponentially decaying layers**—exactly like a 1D skip list generalized to $d$-dimensional proximity graphs.
+
+![Hierarchical Navigable Small World (HNSW) multi-layer graph showing sparse express highway at Layer 2 descending to dense local neighborhood at Layer 0](./assets/lf03e_hnsw_graph.png)
+
+### How Construction and Search Work
+
+1. **Exponential Layer Assignment:** When inserting a new vector, its maximum layer $l$ is sampled from an exponentially decaying probability distribution:
+
+$$
+l = \left\lfloor -\ln\bigl(\text{uniform}(0, 1)\bigr) \cdot m_L \right\rfloor, \qquad m_L = \frac{1}{\ln(M)}
+$$
+
+Every vector lives on **Layer 0** (the dense ground layer); roughly $1/M$ survive to Layer 1, $1/M^2$ to Layer 2, and only a handful reach the top express highway.
+
+2. **Top-Down Greedy Search (`O(log N)`):**
+   - Start at the fixed **Entry Point** on the highest layer (`Layer L_max`).
+   - Greedily hop to whichever neighbor is closer to query $\mathbf{q}$ until reaching a local minimum on that layer (`ef = 1` fast zoom-in).
+   - Drop straight down to the same node on `Layer l - 1` and repeat—taking progressively shorter, finer-grained hops.
+   - Upon reaching **Layer 0**, switch from single-path greedy descent to a **bounded beam search** maintaining a dynamic priority queue of the `efSearch` closest candidates seen so far, returning the top-$k$ exact distances from that beam.
+
+```python
+import heapq
+
+def search_layer(query, entry_id, ef, layer_graph, dist_fn):
+    """Bounded beam search on a single HNSW layer."""
+    entry_dist = dist_fn(query, entry_id)
+    visited = {entry_id}
+    # min-heap of candidates to explore: (distance, node_id)
+    candidates = [(entry_dist, entry_id)]
+    # max-heap (negated distance) tracking the best `ef` results found
+    best = [(-entry_dist, entry_id)]
+
+    while candidates:
+        curr_dist, curr_id = heapq.heappop(candidates)
+        worst_best_dist = -best[0][0]
+        if curr_dist > worst_best_dist and len(best) >= ef:
+            break  # All remaining candidates are farther than our ef-th best
+
+        for neighbor_id in layer_graph[curr_id]:
+            if neighbor_id in visited:
+                continue
+            visited.add(neighbor_id)
+            d = dist_fn(query, neighbor_id)
+            if len(best) < ef or d < -best[0][0]:
+                heapq.heappush(candidates, (d, neighbor_id))
+                heapq.heappush(best, (-d, neighbor_id))
+                if len(best) > ef:
+                    heapq.heappop(best)
+
+    return sorted([(-d, nid) for d, nid in best])
+```
+
+### Production Tuning: The Three HNSW Knobs That Matter
+
+Every production HNSW deployment is governed by three parameters—and seeing how `M` and `efSearch` trade off Recall@10 against RAM makes capacity planning straightforward:
+
+![HNSW Recall@10 vs efSearch across graph degrees M=8 to 64 and total RAM footprint per 1M vectors](./assets/lf03g_hnsw_tuning.png)
+
+- **`M` (max bidirectional links per node, typically `16–48`):** Higher `M` creates denser navigation highways and lifts recall on high-dimensional or tightly clustered corpora, at the cost of extra RAM (`~2 × M × 4` bytes of adjacency pointers per vector on Layer 0) and longer build time.
+- **`efConstruction` (beam width during index build, typically `100–400`):** Controls graph quality at ingestion time. Raising `efConstruction` slows index builds slightly but produces cleaner routing edges with **zero query-time memory penalty**.
+- **`efSearch` (beam width at query time, must be `>= k`, typically `64–256`):** Your live **speed-vs-recall slider**. Dial `efSearch` up for high-stakes compliance queries and down for low-latency autocomplete—without ever rebuilding the index.
+
+### Filtered Vector Search & Disk-Backed Graphs (`DiskANN`)
+
+Two real-world production challenges show up immediately after your first HNSW benchmark:
+
+1. **The Metadata Filtering Trap (Pre-Filter vs. Post-Filter vs. Single-Stage):** Suppose a financial analyst queries *"margin compression"* with a strict SQL filter `ticker = 'NVDA' AND filing_date >= '2024-01-01'` (matching only 0.5% of your 10M-chunk corpus):
+   - **Post-filtering** runs HNSW across all 10M chunks, returns top-100, and then discards 99 of them that fail the filter—leaving you with 1 or 0 results!
+   - **Naive pre-filtering** builds a bitmap of the 50,000 matching rows and falls back to brute-force scanning if the selectivity is high.
+   - **Single-Stage Filtered HNSW** (used in Qdrant, Weaviate, and `pgvector` iterative scans) checks the metadata predicate *inside* the graph traversal loop—continuing to hop through non-matching bridge nodes so the graph never disconnects, while only admitting filter-compliant nodes into the `best` priority queue.
+2. **When HNSW Outgrows RAM (`DiskANN` / Vamana):** Once a corpus crosses 50M–500M vectors, keeping full HNSW graphs in DRAM becomes prohibitively expensive. **DiskANN** (Microsoft Research) builds a single-layer **Vamana** graph tuned for NVMe SSD page reads: tiny PQ-compressed vectors live in RAM for fast distance estimates during graph traversal, while full vectors and adjacency lists stream asynchronously from NVMe SSD in 4 KB blocks—delivering 95%+ Recall@10 over **billion-scale** corpora on a single server at a fraction of DRAM cost!
+
+### Choosing a Production Vector Engine
+
+| Engine | Primary Index | Best Fit | Key Trade-Off |
+| :--- | :--- | :--- | :--- |
+| **FAISS** | `Flat`, `IVFFlat`, `IVFPQ`, `HNSW` | Embedded Python/C++ research, GPU batch search | Library only—no built-in persistence, RBAC, or distributed CRUD |
+| **pgvector (`pgvectorscale`)** | `HNSW`, `IVFFlat`, `DiskANN` | Already running PostgreSQL / TimescaleDB | Zero extra database to operate; ACID joins with relational metadata |
+| **Qdrant / Milvus** | Filtered `HNSW` + `SQ8`/`PQ`/Binary | Dedicated high-QPS multi-tenant vector search | Extra distributed service to operate, best filtered-search throughput |
+
+<Callout variant="warning">
+**The real production cost of HNSW:** HNSW delivers unmatched query latency and recall, **provided the entire graph fits in RAM**. At 10M × 768-D FP32 vectors (`~30.7 GB` raw vectors + `~2–4 GB` graph links), RAM becomes the primary bill—which is why production architectures pair HNSW with scalar (`SQ8`), binary (Hamming), or Product Quantization (`PQ`), or fall back to disk-friendly IVF-PQ when memory is tight.
+</Callout>
+
+## Putting Geometry Into Practice
+
+With similarity metrics, LSH, and HNSW crystal clear, **Part 4** brings everything into runnable code from my [Large-Language-Models](https://github.com/nebuchad-nezzar/Large-Language-Models) notebooks: chunking real financial bond-yield commentary, building **TF-IDF and Okapi BM25 from scratch**, comparing lexical vs. dense retrieval head-to-head, and benchmarking **FAISS `IndexFlatL2` vs. `IndexIVFFlat`** on 15,000 sentences.
+
+## References
+
+- Malkov, Y. A., & Yashunin, D. A. (2018). *Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs*. IEEE TPAMI.
+- Indyk, P., & Motwani, R. (1998). *Approximate Nearest Neighbors: Towards Removing the Curse of Dimensionality*. STOC 1998.
+- Charikar, M. S. (2002). *Similarity Estimation Techniques from Rounding Algorithms* (SimHash / Random Hyperplane LSH). STOC 2002.
+- Aggarwal, C. C., Hinneburg, A., & Keim, D. A. (2001). *On the Surprising Behavior of Distance Metrics in High Dimensional Space*. ICDT 2001.
+- Companion repository: [nebuchad-nezzar/Large-Language-Models](https://github.com/nebuchad-nezzar/Large-Language-Models).

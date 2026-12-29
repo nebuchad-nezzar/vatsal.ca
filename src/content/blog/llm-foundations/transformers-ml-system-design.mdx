@@ -1,0 +1,604 @@
+---
+title: 'Inside the Transformer: Self-Attention From Scratch, LLM Arithmetic & ML System Design'
+description: 'A comprehensive engineering deep dive into Transformer internals—coding causal and multi-head self-attention, RMSNorm, RoPE, and SwiGLU from scratch in PyTorch, understanding how GPT models learn arithmetic, fine-tuning BERT, and designing production 8-layer ML and LLM systems.'
+date: 2024-10-08
+order: 2
+listInBlog: true
+tags: ['LLM', 'Transformers', 'Self-Attention', 'PyTorch', 'ML-System-Design']
+image: 'assets/banner-01.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+Every serious NLP system is trying to answer four questions about a piece of text: *Who is talking? What are they talking about? How do they feel? And why do they feel that way?* The first three are questions of **content**—the raw material sitting on the page. The fourth is a question of **context**—the relationships, positioning, and causal structure that give those words meaning.
+
+For years, Recurrent Neural Networks (RNNs and LSTMs) tried to capture context by marching through sentences one token at a time, compressing everything read so far into a single rolling hidden state. That sequential design hit two hard walls: long-range dependencies decayed across dozens of tokens, and because step $t$ could not compute until step $t-1$ finished, training could not parallelize across modern GPUs.
+
+The 2017 Transformer architecture replaced recurrence with **self-attention**, allowing every token to attend directly to every other token in parallel. In this second post of the series, I open the complete Transformer stack from first principles: contrasting Encoder-Only, Encoder-Decoder, and Decoder-Only families; walking through an interactive trace of the forward pass; coding **scaled dot-product, causal, and multi-head self-attention, RMSNorm, and SwiGLU** from scratch in PyTorch; explaining *how and why* GPT models approximate arithmetic statistically; walking through my `bert-base-uncased` fine-tuning and dense embedding notebooks ([Transformers.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Transformers.ipynb) and [Generation_Basics.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Generation_Basics.ipynb)); and zooming out to the complete **8-layer ML System Design architecture** required to operate LLMs reliably in production.
+
+## Statistical Language Models and the Three Transformer Families
+
+A **language model** is any statistical system trained to estimate the joint probability distribution over sequences of tokens $x_1, x_2, \dots, x_T$. Using the chain rule of probability, any autoregressive language model factors that joint probability into a product of next-token conditionals:
+
+$$
+P(x_1, x_2, \dots, x_T) = \prod_{t=1}^{T} P(x_t \mid x_1, x_2, \dots, x_{t-1})
+$$
+
+During pre-training, the model adjusts its weights $\theta$ to minimize the **negative log-likelihood (cross-entropy loss)** of predicting the true next token across billions or trillions of words:
+
+$$
+\mathcal{L}_{\text{CLM}}(\theta) = -\frac{1}{T} \sum_{t=1}^{T} \log P_\theta(x_t \mid x_{<t})
+$$
+
+A **Transformer** is the neural architecture that computes those token representations using stacked self-attention and feedforward blocks. Depending on which halves of the original 2017 Encoder-Decoder architecture you keep—and which pre-training objective you optimize—you get three distinct model families:
+
+| Family | Representative Models | Pre-Training Objective | Core Architectural Strength |
+| :--- | :--- | :--- | :--- |
+| **Encoder-Only** | `BERT`, `RoBERTa`, `BGE`, `MPNet` | **Masked Language Modeling (MLM):** mask ~15% of tokens and predict them using *both* left and right context | Bidirectional understanding, classification, NER, and dense semantic embeddings |
+| **Encoder-Decoder** | `T5`, `BART`, `FLAN-T5` | **Span Corruption:** mask contiguous spans in the encoder and reconstruct them autoregressively in the decoder | Translation, structured summarization, and conditional sequence-to-sequence tasks |
+| **Decoder-Only** | `GPT`, `Llama`, `Claude`, `PaLM` | **Causal (Left-to-Right) LM:** predict $P(x_t \mid x_{<t})$ strictly from prior tokens | Autoregressive generation, code synthesis, reasoning, and unified instruction following |
+
+In a **Masked LM** (*"We will image the upper and `[MASK]` eyelids to evaluate the structures"*), bidirectional attention lets the model look ahead to *"eyelids"* to infer *"lower"*. Because every token sees the entire sequence, encoder-only models produce extraordinarily rich embeddings for search and classification—but they cannot naturally generate open-ended text.
+
+In a **Causal LM** (*"This is typically covered by most medical `___`"*), future tokens are strictly masked out. Running that next-token prediction loop repeatedly—appending each sampled token back onto the input—turns the model into a unified generator that can also perform classification, extraction, and summarization via prompting.
+
+## Inside the Transformer Block: Interactive Signal Flow & Anatomy
+
+Every Transformer layer stacks four core building blocks: **Token Embeddings + Positional Encodings**, **Multi-Head Self-Attention**, **Residual Connections + Normalization**, and a **Position-Wise Feedforward Network (FFN)**. Trace how a token sequence flows through the repeated layers—and how the KV-Cache short-circuits history recomputation during autoregressive decode—in the interactive diagram below:
+
+<div class="archify-embed">
+<iframe src="/diagrams/transformer-attention-flow.html?theme=dark&embed=1" title="Transformer Block & Multi-Head Self-Attention Flow" style="width: 100%; aspect-ratio: 1235 / 414; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
+
+<p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/transformer-attention-flow.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
+
+Comparing the bidirectional **Encoder** (`BERT`) side by side with the causal **Decoder** (`GPT` / `Llama`) clarifies every structural difference at a glance:
+
+![Transformer model architecture comparing a bidirectional Encoder-Only block against a causal autoregressive Decoder-Only block](./assets/lf01b_transformer_architecture.png)
+
+### Positional Encodings: From Sinusoidal Waves to RoPE
+
+Self-attention computes pairwise dot products between all token vectors simultaneously. Without positional information, *"The bank raised rates"* and *"Rates raised the bank"* would produce identical attention weights!
+
+The original 2017 Transformer added fixed **sinusoidal positional encodings** directly onto the input token embeddings so each position $pos$ receives a unique multi-frequency wave signature:
+
+$$
+PE_{(pos, 2i)} = \sin\!\left(\frac{pos}{10000^{2i / d_{\text{model}}}}\right), \qquad
+PE_{(pos, 2i+1)} = \cos\!\left(\frac{pos}{10000^{2i / d_{\text{model}}}}\right)
+$$
+
+Modern LLMs (`Llama`, `Qwen`, `Mistral`) replaced additive sinusoidal waves with **Rotary Position Embeddings (RoPE)**. Instead of adding a position vector at layer 0, RoPE rotates each 2D pair of dimensions inside the Query vector $\mathbf{q}_m$ and Key vector $\mathbf{k}_n$ by an angle proportional to their token positions $m$ and $n$:
+
+$$
+R_{\theta, m} = \begin{pmatrix} \cos(m\theta) & -\sin(m\theta) \\ \sin(m\theta) & \cos(m\theta) \end{pmatrix}
+$$
+
+Because rotating two vectors by $m\theta$ and $n\theta$ preserves their lengths and shifts the angle between them by exactly $(m - n)\theta$, their inner product depends **strictly on relative distance $(m - n)$**:
+
+$$
+\bigl(R_{\theta, m}\mathbf{q}_m\bigr)^\top \bigl(R_{\theta, n}\mathbf{k}_n\bigr) = \mathbf{q}_m^\top R_{\theta, n - m} \mathbf{k}_n
+$$
+
+That relative-distance property allows RoPE models to extrapolate cleanly to much longer context windows than additive absolute embeddings ever could.
+
+### Pre-Norm (`RMSNorm`) & `SwiGLU` Feedforward Networks
+
+Two quiet architectural upgrades separate 2018 Transformers (`BERT`, `GPT-2`) from 2024 frontier architectures (`Llama-3`, `Mistral`, `Gemma`):
+
+1. **Pre-Norm with `RMSNorm`:** Original Transformers applied `LayerNorm` *after* the residual addition (**Post-Norm**), which caused unstable gradients in deep 40+ layer networks without delicate warmup schedules. Modern Transformers normalize *before* each sub-layer (**Pre-Norm**) and drop mean-centering altogether using **Root Mean Square Normalization (`RMSNorm`)**:
+
+$$
+\text{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \epsilon}} \odot \mathbf{g}
+$$
+
+`RMSNorm` gives identical training stability to `LayerNorm` while running 10–15% faster on GPU kernels.
+
+2. **`SwiGLU` Gated Feedforward Layers:** Classic Transformers used a two-matrix FFN (`Linear(d → 4d) → GELU → Linear(4d → d)`). Modern LLMs add a learned multiplicative gate (**SwiGLU**) using three matrices (`W_gate`, `W_up`, `W_down` with hidden width $\approx \frac{8}{3}d$ to keep parameter count constant):
+
+$$
+\text{SwiGLU}(\mathbf{x}) = \Bigl(\text{SiLU}(\mathbf{x} W_{\text{gate}}) \odot (\mathbf{x} W_{\text{up}})\Bigr) W_{\text{down}}
+$$
+
+While self-attention routes information *across* tokens in the sequence, the FFN performs nonlinear feature composition *within* each token—and mechanistic interpretability research shows that a huge share of a model's factual world knowledge is stored as key-value memories inside these FFN matrices.
+
+### Where Do a Transformer's Parameters Actually Live?
+
+It is eye-opening to break down the exact parameter budget of a single Transformer layer with model dimension $d$ and FFN width $4d$:
+- **Attention projections ($W_q, W_k, W_v, W_o$):** $4 \times d^2 = \mathbf{4d^2}$ parameters per layer.
+- **Feedforward network ($W_1, W_2$):** $d \times 4d + 4d \times d = \mathbf{8d^2}$ parameters per layer.
+- **Total per layer:** $\mathbf{12d^2}$ parameters—meaning **two-thirds (67%) of every Transformer's parameters sit inside the Feedforward MLP**, not inside self-attention!
+
+For `bert-base-uncased` ($L = 12$, $d = 768$, $|V| = 30{,}522$):
+- Token + position embeddings: $\approx 23.8\text{M}$ parameters.
+- 12 Transformer layers ($12 \times 12 \times 768^2$): $\approx 85.0\text{M}$ parameters.
+- LayerNorms + pooler: $\approx 0.7\text{M}$ parameters → **Total: `109.5M` parameters**.
+
+## Coding Self-Attention & a Full Transformer Block From Scratch in PyTorch
+
+The fastest way to strip away the mystique of Transformers is to implement self-attention directly from raw tensor math, following Sebastian Raschka's step-by-step *Self-Attention From Scratch* progression.
+
+### Step 1: Queries, Keys, Values, and Scaled Dot-Product Attention
+
+Given an input sequence matrix $X \in \mathbb{R}^{T \times d_{\text{in}}}$, we project every token into three learned subspaces using trainable weight matrices $W_q, W_k, W_v \in \mathbb{R}^{d_{\text{in}} \times d_k}$:
+
+$$
+Q = X W_q, \qquad K = X W_k, \qquad V = X W_v
+$$
+
+- **Query ($Q$):** What information the current token is searching for.
+- **Key ($K$):** What index signature each token advertises to other tokens.
+- **Value ($V$):** The actual feature payload each token contributes once attended to.
+
+The raw compatibility score between token $i$ and token $j$ is the dot product $\mathbf{q}_i \cdot \mathbf{k}_j$. Why do we divide by $\sqrt{d_k}$? Assume the entries of $\mathbf{q}$ and $\mathbf{k}$ are independent zero-mean, unit-variance random variables. Then their dot product has variance:
+
+$$
+\text{Var}(\mathbf{q} \cdot \mathbf{k}) = \text{Var}\!\left(\sum_{r=1}^{d_k} q_r k_r\right) = \sum_{r=1}^{d_k} 1 = d_k
+$$
+
+Dividing by $\sqrt{d_k}$ restores unit variance ($\text{Var} = 1$) regardless of head dimension, preventing large dot products from pushing `softmax` into flat `0`/`1` saturation where gradients vanish:
+
+$$
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}}\right) V
+$$
+
+### Worked Numerical Trace (3 Tokens, $d_k = 2$)
+
+Suppose a 3-token sequence (`["Fed", "cut", "rates"]`) produces projected $Q, K, V \in \mathbb{R}^{3 \times 2}$:
+- Token 2 (`"rates"`) has query $\mathbf{q}_3 = [1.0, 1.0]$.
+- Keys are $\mathbf{k}_1 = [1.0, 0.0]$ (`"Fed"`), $\mathbf{k}_2 = [1.0, 1.0]$ (`"cut"`), $\mathbf{k}_3 = [0.0, 1.0]$ (`"rates"`).
+- Raw dot products $\mathbf{q}_3 \cdot K^\top = [1.0,\; 2.0,\; 1.0]$.
+- Scale by $\sqrt{d_k} = \sqrt{2} \approx 1.414$: $[0.707,\; 1.414,\; 0.707]$.
+- Apply `softmax`: $[0.248,\; \mathbf{0.504},\; 0.248]$.
+- Output context vector for `"rates"` is $0.248\,\mathbf{v}_1 + \mathbf{0.504}\,\mathbf{v}_2 + 0.248\,\mathbf{v}_3$—pulling half its contextual meaning directly from the action verb `"cut"`!
+
+### Step 2: Enforcing Causality with an Upper-Triangular Mask
+
+In an encoder (`BERT`), every token attends to every other token (`unmasked`). In an autoregressive decoder (`GPT`), token $t$ must strictly attend only to positions $1 \dots t$—never to future tokens $t+1 \dots T$. Filling the upper triangle strictly above the diagonal with $-\infty$ right before `softmax` guarantees $e^{-\infty} = 0$ with zero future leakage:
+
+```python
+import torch
+import torch.nn as nn
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, d_in: int, d_out: int, context_len: int, dropout: float = 0.1):
+        super().__init__()
+        self.W_q = nn.Linear(d_in, d_out, bias=False)
+        self.W_k = nn.Linear(d_in, d_out, bias=False)
+        self.W_v = nn.Linear(d_in, d_out, bias=False)
+        self.dropout = nn.Dropout(dropout)
+        # Upper-triangular 1s block future tokens j > i
+        self.register_buffer(
+            "mask", torch.triu(torch.ones(context_len, context_len), diagonal=1)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [batch_size, seq_len, d_in]
+        _, T, _ = x.shape
+        Q, K, V = self.W_q(x), self.W_k(x), self.W_v(x)
+
+        scores = (Q @ K.transpose(-2, -1)) / (K.shape[-1] ** 0.5)
+        scores = scores.masked_fill(self.mask[:T, :T].bool(), float("-inf"))
+
+        weights = self.dropout(torch.softmax(scores, dim=-1))
+        return weights @ V
+```
+
+### Step 3: Vectorized Multi-Head Attention + Full Modern Transformer Block
+
+A single attention head blends all syntactic and semantic signals into one weighted average. **Multi-Head Attention** runs $h$ parallel heads ($d_k = d_{\text{model}} / h$, e.g., $12 \times 64 = 768$) inside a single batched tensor reshape—letting one head track subject-verb agreement while another resolves pronoun coreference and another tracks negation.
+
+Combining `RMSNorm`, vectorized `MultiHeadAttention`, and a `SwiGLU` FFN gives a complete, modern Pre-Norm GPT Transformer block in ~60 lines of clean PyTorch:
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, d_model: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(d_model))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * rms * self.weight
+
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model: int, context_len: int, num_heads: int, dropout: float = 0.1):
+        super().__init__()
+        assert d_model % num_heads == 0
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+
+        self.W_q = nn.Linear(d_model, d_model, bias=False)
+        self.W_k = nn.Linear(d_model, d_model, bias=False)
+        self.W_v = nn.Linear(d_model, d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.dropout = nn.Dropout(dropout)
+        self.register_buffer(
+            "mask", torch.triu(torch.ones(context_len, context_len), diagonal=1)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape
+        Q = self.W_q(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        K = self.W_k(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        V = self.W_v(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+
+        scores = (Q @ K.transpose(-2, -1)) / (self.head_dim ** 0.5)
+        scores = scores.masked_fill(self.mask[:T, :T].bool(), float("-inf"))
+        weights = self.dropout(torch.softmax(scores, dim=-1))
+
+        context = (weights @ V).transpose(1, 2).contiguous().view(B, T, C)
+        return self.out_proj(context)
+
+class SwiGLUFFN(nn.Module):
+    def __init__(self, d_model: int, hidden_dim: int):
+        super().__init__()
+        self.w_gate = nn.Linear(d_model, hidden_dim, bias=False)
+        self.w_up   = nn.Linear(d_model, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(nn.functional.silu(self.w_gate(x)) * self.w_up(x))
+
+class ModernTransformerBlock(nn.Module):
+    def __init__(self, d_model: int, context_len: int, num_heads: int):
+        super().__init__()
+        self.norm1 = RMSNorm(d_model)
+        self.attn  = MultiHeadAttention(d_model, context_len, num_heads)
+        self.norm2 = RMSNorm(d_model)
+        self.ffn   = SwiGLUFFN(d_model, hidden_dim=int(d_model * 8 / 3))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x))   # Pre-Norm attention + residual stream
+        x = x + self.ffn(self.norm2(x))    # Pre-Norm SwiGLU FFN + residual stream
+        return x
+
+# Sanity check: [batch=2, seq_len=16, d_model=768]
+block = ModernTransformerBlock(d_model=768, context_len=512, num_heads=12)
+y = block(torch.randn(2, 16, 768))
+assert y.shape == (2, 16, 768)
+```
+
+### Breaking the Quadratic Wall: FlashAttention & Grouped-Query Attention (GQA)
+
+Look back at `scores = Q @ K.transpose(-2, -1)`. For sequence length $T$, storing that $T \times T$ attention matrix for every head takes $O(h \cdot T^2)$ HBM memory. At $T = 128\text{K}$ tokens and 32 heads, a single layer's raw attention matrix would consume **over 1 terabyte of GPU memory**!
+
+Two hardware-aware breakthroughs made long-context LLMs physically possible:
+
+1. **FlashAttention (Dao et al., 2022):** Never writes the $T \times T$ attention matrix to slow HBM at all! Instead, it tiles $Q, K, V$ into small blocks that fit entirely inside ultra-fast on-chip GPU SRAM (~20 MB), computes exact attention using an **online softmax** running-maximum trick, and writes only the final $T \times d$ output back to HBM—dropping attention memory from **$O(T^2)$ straight down to $O(T)$** with zero mathematical approximation.
+2. **Grouped-Query Attention (GQA):** Standard Multi-Head Attention (`MHA`) stores a separate Key and Value head for every Query head ($n_{\text{kv}} = n_q$). **GQA** shares one Key/Value head across a group of 4 to 8 Query heads ($n_{\text{kv}} = n_q / 8$), cutting **KV-Cache memory and decode bandwidth by 8×** while preserving nearly identical reasoning quality.
+
+### Complexity Comparison Across Sequence Architectures
+
+Putting RNNs, vanilla Self-Attention, FlashAttention, and GQA side by side makes the hardware trade-offs unmistakable:
+
+| Architecture | Training Parallelism | Time Complexity (Prefill) | Attention HBM Memory | Decode KV-Cache per Token |
+| :--- | :---: | :---: | :---: | :---: |
+| **RNN / LSTM** | $O(T)$ sequential (slow) | $O(T \cdot d^2)$ | $O(T \cdot d)$ | $O(d)$ fixed state (lossy) |
+| **Vanilla Self-Attention (MHA)** | $O(1)$ fully parallel | $O(T^2 \cdot d + T \cdot d^2)$ | $O(h \cdot T^2)$ *(OOMs!)* | $2 \cdot L \cdot n_q \cdot d_k$ |
+| **FlashAttention (Exact)** | $O(1)$ fully parallel | $O(T^2 \cdot d)$ *(SRAM-tiled)* | **$O(T \cdot d)$** *(linear!)* | $2 \cdot L \cdot n_q \cdot d_k$ |
+| **FlashAttention + GQA** | $O(1)$ fully parallel | $O(T^2 \cdot d)$ | **$O(T \cdot d)$** | **$2 \cdot L \cdot (n_q / g) \cdot d_k$** *(8× smaller)* |
+
+## Cross-Attention, Decoding Mechanics & Neural Scaling Laws
+
+Three additional pillars complete the modern Transformer picture before we move into arithmetic and production system design: how **Cross-Attention** bridges encoders and decoders, how **Sampling / Decoding** turns raw logits into text, and how **Chinchilla Scaling Laws** govern compute-optimal training.
+
+### Cross-Attention in Encoder-Decoder Models (`T5` / `BART`)
+
+In an Encoder-Decoder model, the encoder processes the entire source sequence $X_{\text{src}}$ bidirectionally to produce memory states $H_{\text{enc}}$. Inside each decoder layer, right after Masked Causal Self-Attention, a **Cross-Attention** sub-layer links the two halves:
+- **Queries ($Q$)** come from the **decoder's** current hidden state (*"what do I need from the source document to write the next word?"*).
+- **Keys ($K$) and Values ($V$)** come from the **encoder's** final output $H_{\text{enc}}$ (*"here is everything in the source document"*).
+
+Why did Decoder-Only models (`GPT`, `Llama`, `Claude`) eventually overtake Encoder-Decoder models as the universal frontier architecture? Three practical reasons: a single unified causal graph simplifies distributed tensor/pipeline parallelism, **prefix KV-caching** works uniformly across system prompts and multi-turn histories, and empirical scaling studies showed decoder-only models transfer more cleanly to zero-shot and few-shot in-context tasks.
+
+### Turning Logits Into Text: Temperature, Top-$k$ & Top-$p$ (Nucleus) Sampling
+
+At the top of the Transformer stack, the LM Head projects the final hidden state $\mathbf{h}_T \in \mathbb{R}^d$ into a raw vector of unnormalized scores (logits) $\mathbf{z} \in \mathbb{R}^{|V|}$ over the entire vocabulary (e.g., `128,256` tokens in Llama-3). Converting those logits into the next token is controlled by **temperature scaling ($\tau$)** and **truncation filters**:
+
+$$
+P(y_t = i \mid y_{<t}) = \frac{\exp(z_i / \tau)}{\sum_{j=1}^{|V|} \exp(z_j / \tau)}
+$$
+
+- **Greedy Decoding ($\tau \to 0$):** Always picks $\arg\max_i z_i$. Completely deterministic—ideal for JSON extraction, SQL generation, and reproducible financial classification.
+- **Low Temperature ($\tau \in [0.1, 0.3]$):** Sharpens the probability distribution toward high-confidence tokens while allowing minimal phrasing variation.
+- **High Temperature ($\tau > 1.0$):** Flattens the distribution toward uniform, boosting creativity while sharply raising hallucination risk.
+- **Top-$k$ Filtering:** Zeroes out all tokens except the $k$ highest-probability candidates (e.g., `k = 40`) before re-normalizing. Simple, but rigid—when the model is 99% sure of the next word, forcing 40 candidates includes 39 garbage tokens; when 100 valid words exist, capping at 40 cuts off good ones.
+- **Top-$p$ (Nucleus) Sampling:** Dynamically selects the smallest set of top-ranked tokens whose cumulative probability exceeds $p$ (e.g., `p = 0.90`). Tightens automatically when the model is certain and widens when multiple continuations are genuinely valid:
+
+```python
+import torch
+
+def sample_next_token(logits: torch.Tensor, temperature: float = 0.2, top_p: float = 0.9) -> int:
+    """Temperature + Top-p (Nucleus) sampling from raw LM head logits [vocab_size]."""
+    if temperature <= 0.0:
+        return int(torch.argmax(logits).item())
+
+    scaled = logits / temperature
+    sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
+    probs = torch.softmax(sorted_logits, dim=-1)
+    cum_probs = torch.cumsum(probs, dim=-1)
+
+    # Mask out tokens strictly beyond the cumulative probability nucleus p
+    remove_mask = cum_probs > top_p
+    remove_mask[1:] = remove_mask[:-1].clone()
+    remove_mask[0] = False  # Always keep at least the top-1 token
+
+    sorted_logits[remove_mask] = float("-inf")
+    filtered_probs = torch.softmax(sorted_logits, dim=-1)
+    sampled_pos = torch.multinomial(filtered_probs, num_samples=1)
+    return int(sorted_idx[sampled_pos].item())
+```
+
+### Neural Scaling Laws: Kaplan vs. Chinchilla Compute-Optimal Training
+
+Why did simply making Transformers bigger work so predictably from 2019 to 2024? Because pre-training cross-entropy loss $L(N, D)$ follows a remarkably smooth power law in model parameter count $N$ and training token count $D$ (Hoffmann et al., 2022 — *Chinchilla*):
+
+$$
+L(N, D) = E + \frac{A}{N^\alpha} + \frac{B}{D^\beta}
+$$
+
+where $E \approx 1.69$ represents the irreducible entropy of natural language, $\alpha \approx 0.34$, and $\beta \approx 0.28$. Two operational rules fell straight out of that equation:
+
+1. **Compute-Optimal Training ($D \approx 20 N$):** Early models like GPT-3 (175B params trained on 300B tokens) were massively under-trained. For a fixed training FLOP budget ($C \approx 6 N D$), training a 70B model on 1.4T tokens beats a 280B model trained on 300B tokens at the exact same compute cost.
+2. **Inference-Optimal Over-Training (Modern Era):** Chinchilla optimizes *training* FLOPs, not *serving* FLOPs! If you will serve a model to millions of users, it pays to **deliberately over-train a smaller model** way past $20 N$ (e.g., Llama-3 8B trained on **15 trillion tokens** — nearly `1,875 N`!) so you capture 70B-class quality inside an 8B-parameter latency and VRAM envelope.
+
+## How GPT Models Actually Learn Arithmetic (and Why They Fail)
+
+One of the sharpest stress tests of what a Transformer *actually* does inside its layers is asking how a model like ChatGPT—which has **no ALU, no calculator, and no symbolic integer type**—can still answer `241 - (-241) + 1 = 483` or reason through the classic *"5 machines take 5 minutes to make 5 widgets"* word problem, yet abruptly fail on `4,821 × 7,394`.
+
+As Paul Pallaghy's analysis of LLM arithmetic makes clear, a decoder-only Transformer does not "know what a number is" in a symbolic sense. It approximates arithmetic through **four purely statistical and circuit-level mechanisms**:
+
+1. **Inconsistent Subword Digit Tokenization:** Byte-Pair Encoding splits numbers by *corpus frequency*, not by decimal place value. `"2024"` might be a single token, while `"284917"` splits into `["284", "917"]` or `["28", "49", "17"]`. Because the ones, tens, and hundreds columns do not even align across tokens, the model has to waste attention heads just reconstructing decimal place positions.
+2. **Distributional Memorization of Low-Digit Tables:** Having ingested billions of tokens of textbooks, spreadsheets, GitHub code, and math forums, the model memorizes small addition and multiplication tables directly inside its FFN weights (`47 × 83` appears often enough—or close enough to neighboring pairs—to retrieve accurately).
+3. **Fixed-Depth Carry-Propagation Limit:** A single forward pass through an $L$-layer Transformer performs a strictly bounded depth of sequential computation. Computing the middle digits of a 5-digit multiplication requires summing multiple partial products and propagating carries across up to 10 decimal columns—far more sequential steps than a single forward pass can execute reliably when predicting left-to-right!
+4. **Left-to-Right Output Penalty:** Humans multiply right-to-left (ones digit first, carrying left). An autoregressive LLM is forced to output the **most significant (leftmost) digit first**—before it has even computed the carries coming from the right!
+
+![Exact-match multiplication accuracy decay across 2-digit to 5-digit numbers comparing direct LLM prediction, chain-of-thought, and deterministic Python tool calls](./assets/lf01c_llm_arithmetic_decay.png)
+
+Look at the exact accuracy decay across digit counts in the chart above:
+
+- **Direct token prediction collapses** from ~94% on 2-digit multiplication down to ~12% on 4-digit and ~2% on 5-digit products—characteristically getting the first and last digits right (easy leading/trailing patterns) while hallucinating the middle carry digits.
+- **Chain-of-Thought (CoT) scratchpads recover substantial accuracy** because writing intermediate partial products (`4821 × 7000 + 4821 × 300 + ...`) externalizes working memory into the context window, granting the Transformer extra forward passes per sub-step. Even with CoT, long arithmetic chains still carry a non-zero slip rate.
+- **Deterministic tool routing (Python / SQL / symbolic solver)** holds at **100.0%** regardless of digit count or formula complexity.
+
+<Callout variant="warning">
+**Hard rule for institutional finance:** Never allow a language model to compute portfolio PnL, Black-Scholes Greeks, VaR, or bond duration via next-token sampling. Use the LLM strictly for intent parsing, schema construction, and narrative synthesis; route every numerical calculation to deterministic Python, SQL, or C++ execution.
+</Callout>
+
+## Hands-On PyTorch Walkthrough: Fine-Tuning `bert-base-uncased` & Dense Embeddings
+
+To ground the theory in real GPU training dynamics, I built two companion notebooks in [nebuchad-nezzar/Large-Language-Models](https://github.com/nebuchad-nezzar/Large-Language-Models): [Transformers.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Transformers.ipynb) and [Generation_Basics.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Generation_Basics.ipynb).
+
+### Fine-Tuning `bert-base-uncased` (109.5M Parameters)
+
+In [Transformers.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Transformers.ipynb), I loaded `bert-base-uncased` (12 encoder layers, 12 attention heads, hidden dimension `768`, **`109,483,778` trainable parameters**) and trained a binary sentiment classifier on the 25,000-example IMDB dataset (split 75% train / 25% validation, dynamic per-batch padding via `nn.utils.rnn.pad_sequence`, `Adam` at `lr = 1e-5`, and `CrossEntropyLoss`).
+
+Here is the complete PyTorch model wrapper and training/evaluation loop structure—including gradient norm clipping (essential for preventing exploding updates on long reviews) and validation-loss checkpointing:
+
+```python
+import torch
+import torch.nn as nn
+
+class TransformerClassifier(nn.Module):
+    def __init__(self, transformer, output_dim: int, freeze: bool = False):
+        super().__init__()
+        self.transformer = transformer
+        self.fc = nn.Linear(transformer.config.hidden_size, output_dim)
+        if freeze:
+            for param in self.transformer.parameters():
+                param.requires_grad = False
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        # ids: [batch_size, seq_len]
+        output = self.transformer(ids, output_attentions=True)
+        cls_hidden = output.last_hidden_state[:, 0, :]  # [CLS] aggregate representation
+        return self.fc(cls_hidden)
+
+def train_epoch(model, loader, optimizer, criterion, device, max_grad_norm: float = 1.0):
+    model.train()
+    total_loss, correct, total = 0.0, 0, 0
+    for batch in loader:
+        ids, labels = batch["ids"].to(device), batch["label"].to(device)
+        optimizer.zero_grad()
+        logits = model(ids)
+        loss = criterion(logits, labels)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        optimizer.step()
+
+        total_loss += loss.item() * labels.size(0)
+        correct += (logits.argmax(dim=-1) == labels).sum().item()
+        total += labels.size(0)
+    return total_loss / total, correct / total
+```
+
+In larger fine-tuning runs, pairing `AdamW` (decoupled weight decay) with a **linear warmup + cosine learning-rate decay schedule** prevents early gradient shocks from corrupting pre-trained self-attention weights:
+
+$$
+\eta(t) = \eta_{\min} + \frac{1}{2}(\eta_{\max} - \eta_{\min})\left(1 + \cos\!\left(\pi \frac{t - t_{\text{warm}}}{T_{\text{total}} - t_{\text{warm}}}\right)\right)
+$$
+
+![Validation accuracy and cross-entropy loss comparing full BERT fine-tuning against a frozen linear probe](./assets/lf01_bert_finetune_curves.png)
+
+Comparing `freeze=True` (updating only the 1,538 linear-head weights) against `freeze=False` (full encoder adaptation at `lr = 1e-5`) highlights two core empirical lessons:
+
+- **Full representation adaptation adds ~11 percentage points of accuracy** (`93.3%` vs. `82.4%`): rotating internal attention heads toward domain-specific sentiment cues matters far more than fitting a linear boundary on frozen masked-language-model features.
+- **Stop on validation loss, not training accuracy:** Validation cross-entropy bottoms out around Epoch 3 before climbing upward as 109.5M parameters begin memorizing the 18,750 training reviews.
+
+### Dense Sentence Embeddings and Asymmetric Retrieval (DPR)
+
+Stripping off the classification head and pooling token states into a unit vector $\mathbf{u} \in \mathbb{R}^{768}$ turns semantic similarity into pure cosine geometry ($\cos\theta = \mathbf{u} \cdot \mathbf{v}$). Testing `BAAI/bge-base-en-v1.5` in [Generation_Basics.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Generation_Basics.ipynb) shows how cleanly dense encoders preserve controlled semantic edits while pushing unrelated financial commentary into near-orthogonal space:
+
+![Cosine similarity heatmap across controlled sentence pairs using bge-base-en-v1.5](./assets/lf02_embedding_cosine_geometry.png)
+
+For question-answering retrieval—where a short question (*"what is the capital city of australia?"*) and a factual passage (*"canberra is the capital city of australia"*) have very different grammatical distributions—a single shared encoder underperforms. **Dense Passage Retrieval (DPR)** (`facebook/dpr-question_encoder-single-nq-base` + `facebook/dpr-ctx_encoder-single-nq-base`) trains **two separate BERT encoders** into a shared Maximum Inner Product Search (MIPS) space using contrastive negative log-likelihood:
+
+$$
+\mathcal{L}_{\text{DPR}}(q_i, p_i^+, \{p_{i,j}^-\}) = -\log \frac{\exp\bigl(E_Q(q_i)^\top E_P(p_i^+)\bigr)}{\exp\bigl(E_Q(q_i)^\top E_P(p_i^+)\bigr) + \sum_j \exp\bigl(E_Q(q_i)^\top E_P(p_{i,j}^-)\bigr)}
+$$
+
+Pre-computing passage embeddings $E_P(p)$ offline turns live retrieval over millions of documents into a single matrix multiplication at query time.
+
+## Production ML System Design: Bridging the "Valley of Complexity"
+
+Understanding self-attention, RoPE, and PyTorch fine-tuning is table stakes—and it is still only **one small box** inside a real production AI system. The most expensive mistake engineering organizations make is confusing a working Jupyter notebook (*Possible*) with a reliable, auditable production service (*Easy*). What bridges that **"Valley of Complexity"** is **ML System Design & Infrastructure**.
+
+Trace how raw warehouse data, chunking/embedding ETL, versioned model registries, governed API routing, classical ML models, LLMs, and live drift-triggered feedback loops actually connect in production:
+
+<div class="archify-embed">
+<iframe src="/diagrams/ml-system-design-lifecycle.html?theme=dark&embed=1" title="Production LLM & ML System Design Architecture" style="width: 100%; aspect-ratio: 1300 / 550; border: 1px solid #2C2925; border-radius: 12px; background: #121110; display: block;" loading="lazy"></iframe>
+</div>
+
+<p class="text-center text-xs text-muted-foreground mt-2"><a href="/diagrams/ml-system-design-lifecycle.html?theme=dark" target="_blank" rel="noopener noreferrer">Open full interactive view</a></p>
+
+### Why ML Systems Differ From Traditional Software Systems
+
+In traditional software engineering, if code passes unit tests and inputs obey the API schema, behavior stays deterministic forever. In **ML & LLM System Design**, your production behavior is a function of **three moving parts simultaneously**:
+
+$$
+\text{Production Behavior} = f\bigl(\text{Code},\; \text{Model / Prompt Weights},\; \text{Live Data Distribution}\bigr)
+$$
+
+Even when nobody touches a single line of code, production accuracy silently degrades over time because the outside world changes—new tickers list, macro regimes shift, terminology evolves, or upstream API vendors silently update base model checkpoints. That is why ML System Design is a **cyclical closed loop**, never a one-way waterfall:
+
+1. **Problem Identification & Metric Alignment:** Translating an executive or desk goal into both an offline proxy metric (Recall@10, F1, exact-match JSON validity) and an online business/risk metric (latency SLA, human override rate, PnL impact).
+2. **Data Pipeline & Immutable Versioning:** Cleaning, deduplicating, chunking, and snapshotting datasets with content hashes so any model or retrieval index can be rolled back identically.
+3. **Model Selection & Training:** Choosing the *simplest* architecture that clears the accuracy bar—often a deterministic rule or GBDT before ever introducing an LLM.
+4. **Offline Evaluation & Packaging:** Automated regression suites, golden test sets, adversarial probes, and immutable container images.
+5. **Governed Deployment (Shadow → Canary → Full Rollout):** Running a new model or prompt in **shadow mode** (scoring live traffic silently without affecting users) before promoting it to 5% canary traffic and 100% production.
+6. **Live Monitoring & Automated Decay Triggers:** Continuously measuring latency (`p50`/`p99`), drift, and grounding failures—automatically firing re-indexing or retraining pipelines when metrics breach thresholds.
+
+### The 8-Layer Production Infrastructure Stack
+
+Zooming out across the entire engineering organization reveals why **LLMs are just one component at the very top of an 8-layer stack** (adapted from Ville Tuulos's *Effective Data Science Infrastructure* framework):
+
+![The 8-layer production ML and LLM infrastructure stack showing where model development sits](./assets/lf02b_ml_system_stack.png)
+
+Every layer carries a concrete, non-negotiable engineering responsibility:
+
+| Layer | Core Responsibility | What Breaks When You Skip It |
+| :--- | :--- | :--- |
+| **1. Data Warehouse & Storage** | Immutable ground-truth records (`TimescaleDB`, Postgres, S3/Parquet) | No audit trail, impossible to reproduce historical backtests or RAG evaluations |
+| **2. Compute Resources** | GPU/CPU pools, autoscaling, memory/VRAM quotas | OOM crashes under traffic spikes or runaway cloud bills |
+| **3. Orchestration & Scheduling** | DAGs, async queues, retry logic, incremental document indexing | Stale embeddings, half-finished ETL jobs, silent data gaps |
+| **4. Versioning & Lineage** | Dataset snapshots, prompt/model registry, chunking-config hashes | Zero ability to tell *which* prompt or chunking tweak caused Tuesday's regression |
+| **5. System Architecture** | API gateways, rate limiters, programmatic guardrails, caching | Latency cascades, prompt-injection leaks, unbudgeted vendor API spend |
+| **6. Model Operations (MLOps)** | Serving (`vLLM`), shadow/canary deploys, `p99` telemetry, rollback | Broken deployments stay live for hours; silent model drift goes unnoticed |
+| **7. Feature & Context Engineering** | Chunking, BM25 + HNSW vector indices, real-time feature stores | Garbage-in retrieval that no frontier LLM can rescue |
+| **8. Model Development & LLMs** | Prompts, self-attention fine-tuning, evals, LoRA adapters | Only ~10% of the production codebase—yet where 90% of hype lives |
+
+### The Three Silent Killers of Production ML & LLM Systems
+
+Across real-world deployments, systems rarely die from a syntax crash—they die quietly from three structural failure modes:
+
+1. **Training-Serving Skew (Offline vs. Online Feature Skew):** Your offline evaluation script cleans punctuation, strips HTML, and chunks text with `tiktoken`, while your live API endpoint uses a slightly different regex or stale tokenizer version. Offline metrics look 96% accurate; live production silently drops to 74%. **Fix:** Share the exact same versioned preprocessing/chunking library between offline evals and online serving.
+2. **Data Drift vs. Concept Drift:**
+   - *Data (Covariate) Drift:* The distribution of incoming queries $P(X)$ shifts (e.g., an FOMC rate shock floods a financial assistant with unfamiliar macro acronyms). Measured quantitatively via **Population Stability Index (PSI)** or KL-divergence:
+
+$$
+\text{PSI} = \sum_{i=1}^{B} (p_i - q_i) \ln\!\left(\frac{p_i}{q_i}\right)
+$$
+
+   *(Rule of thumb: $\text{PSI} < 0.1$ stable, $0.1 \le \text{PSI} < 0.25$ moderate shift, $\text{PSI} \ge 0.25$ major shift requiring intervention.)*
+   - *Concept Drift:* The true relationship $P(Y \mid X)$ changes—what counted as a "high-yield" bond or an "in-scope" policy answer last year is no longer valid today. Only fresh ground-truth labels and periodic human-audited eval sets catch concept drift.
+3. **Unbounded Vendor & Latency Coupling:** Hard-coding a single third-party LLM endpoint directly inside business logic without fallback routing, response caching, or timeout circuit breakers turns a provider outage into a total application outage. **Fix:** Put every LLM call behind a governed gateway with strict timeouts, structured schema validation, and model-agnostic routing.
+
+### How LLMs Complement Traditional ML Inside One Governance Boundary
+
+The cleanest mental model for institutional AI architecture is **division of labor**:
+
+- **Traditional ML & Deterministic Code** own what requires exact numerical calibration, microsecond latency, and mathematical guarantees: tabular credit/risk GBDTs, Black-Scholes/Monte Carlo pricing engines, ACID SQL ledgers, and deterministic compliance checks.
+- **LLMs & Foundation Models** own what classical ML could never touch cleanly: unstructured filing synthesis, cross-document research, natural-language query translation, and structured extraction from messy prose.
+- **Both live inside one Organizational Governance Boundary:** sharing the same immutable data warehouse, the same versioned lineage registry, the same access controls, and the same live drift/latency telemetry.
+
+## End-to-End ML System Design Case Study: Institutional Research & Risk Assistant
+
+To pull every layer of this post together, let's design a real production system from scratch—the exact way you architect it on a Staff/Quant Systems whiteboard or inside an investment firm: **an institutional research and portfolio-risk assistant serving 500 analysts and PMs across 2 million SEC filings, earnings transcripts, and live TimescaleDB market feeds**.
+
+### Step 1: Functional & Non-Functional Requirements
+
+- **Functional:** Answer cross-document fundamental queries with verbatim primary-source citations; pull live portfolio exposures, Greeks, and PnL via deterministic SQL/Python tools; enforce strict compliance rails (no unapproved external web leaks, full audit logging).
+- **Non-Functional SLAs:**
+  - `p95` Time-to-First-Token (`TTFT`) $\le 1.2\text{ s}$
+  - `p99` Retrieval latency (BM25 + HNSW + reranker) $\le 180\text{ ms}$
+  - **0.0%** tolerance for LLM-hallucinated portfolio numbers (all math routed to deterministic code)
+  - Full query/source/output auditability retained for 7 years (SEC/FINRA compliance)
+
+### Step 2: Back-of-the-Envelope Capacity & Throughput Math
+
+Never pick hardware before writing the numbers down:
+- **Peak QPS:** 500 users × 10 queries/hour during market open (`9:30–10:30 AM`) = `5,000 queries/hr` $\approx 1.4\text{ avg QPS}$, with **5× burst factor** → size for **`~8 peak concurrent requests`**.
+- **Corpus & Index Size:** 2M documents × ~25 chunks/doc = **50M chunks**. At 768-D FP32 vectors, raw embeddings take $50 \times 10^6 \times 768 \times 4 \approx \mathbf{153\text{ GB}}$; with `SQ8` scalar quantization + HNSW (`M = 16`), the full vector index fits cleanly in **~50 GB RAM** on a single high-memory search node (sharded across 2 replicas for HA).
+- **LLM Serving Budget:** Serving a 70B model in **4-bit `AWQ` + `FP8` KV-Cache** across `8` concurrent `16K`-token sessions requires `~38.5 GB` (weights) + `~20 GB` (KV-cache) + `~8 GB` (runtime) $\approx \mathbf{66.5\text{ GB}}$—fitting cleanly on **1× 80 GB H100** (deploy **2× H100** active-active for zero-downtime failover and rolling prompt/model upgrades!).
+
+### Step 3: Request Execution Path & Tool Isolation
+
+1. **Ingress Gateway (`Layer 5`):** Authenticates user RBAC permissions (entitlement filtering ensures Analyst A's retrieval query *never* fetches restricted private-side deal memos!), runs a fast `~20 ms` input guardrail check, and logs an immutable `request_id`.
+2. **Intent Router (`Layer 5/8`):** A lightweight fine-tuned encoder (`~8 ms`) classifies whether the query needs **Document RAG**, **Deterministic Portfolio/Risk Tool**, or **Hybrid Both**.
+3. **Parallel Grounding (`Layer 7`):**
+   - *Document branch:* Runs BM25 + HNSW vector search filtered by RBAC entitlements and date metadata → cross-encoder reranks top 50 → top 8 verbatim chunks.
+   - *Quantitative branch:* Calls read-only parameterized SQL / Python risk microservices against `TimescaleDB` (returning exact verified JSON numbers—never letting the LLM compute a sum or Greek!).
+4. **Constrained Generation (`Layer 8`):** Streams the response from the `vLLM` cluster with `temperature = 0.1`, frozen prefix KV-cache for the system prompt, and mandatory `[src_id]` citation pointers.
+5. **Async Telemetry & Decay Loop (`Layer 6`):** Records TTFT, ITL, token counts, citation-entailment scores, and user feedback asynchronously to the warehouse. If weekly `PSI` on incoming query embeddings crosses `0.25` or citation entailment drops below `95%`, an automated alert triggers retrieval/eval review.
+
+### Step 4: Failure Modes & Degradation Playbook
+
+| Failure Mode | Symptom | Engineered Mitigation |
+| :--- | :--- | :--- |
+| **Vector DB node failure** | Retrieval timeout (`> 250 ms`) | Automatic fallback to BM25 lexical index + secondary HNSW replica; never hang the gateway |
+| **LLM GPU OOM / Traffic spike** | Queue depth climbs, `TTFT > 3 s` | Token-bucket rate limiter + graceful degradation to fast 8B fallback model for simple lookups |
+| **Silent prompt/chunking regression** | Citation entailment drops in shadow mode | Automated CI/CD eval gate blocks canary promotion whenever golden-set faithfulness drops `> 1%` |
+| **Numerical hallucination attempt** | Model invents a ratio not in tool output | Output verifier cross-checks every dollar/bps figure against retrieved JSON/verbatim spans before display |
+
+<Callout variant="tip">
+**The systems engineering reality:** A Jupyter notebook proves a Transformer can solve a task once. The bottom seven layers of the ML stack are what guarantee it solves that task deterministically, audibly, and within strict latency budgets ten thousand times a day.
+</Callout>
+
+## Post-Training Alignment: Why Raw Pre-Trained Transformers Are Not Assistants
+
+A base Transformer trained purely on next-token prediction ($\mathcal{L}_{\text{CLM}}$) is **not** a helpful assistant—it is a document-completion engine. Ask a raw base model *"What is the formula for Black-Scholes delta?"* and it might reply with *"What is the formula for Black-Scholes gamma? What is the formula for Black-Scholes vega?"* because it looks like a list of textbook exam questions.
+
+Turning a base foundation model into a reliable, instruction-following system requires **two post-training stages**:
+
+1. **Supervised Fine-Tuning (SFT):** Trains the base model on 10K–100K high-quality `(instruction, ideal_response)` demonstrations using standard cross-entropy loss masked strictly over the assistant response tokens. SFT teaches *format, tone, and conversational structure*.
+2. **Preference Alignment (`RLHF` or `DPO`):** SFT alone still struggles to distinguish a subtly hallucinated or overly verbose response from a sharp, grounded one. Preference alignment trains on human-ranked pairs $(y_w \succ y_l \mid x)$ where $y_w$ is the preferred ("winning") completion and $y_l$ is the rejected ("losing") completion.
+   - **RLHF (PPO):** Trains a separate Reward Model $r_\phi(x, y)$ and optimizes the policy $\pi_\theta$ via Reinforcement Learning with a KL-divergence penalty keeping $\pi_\theta$ close to the reference SFT model $\pi_{\text{ref}}$.
+   - **Direct Preference Optimization (`DPO`, Rafailov et al., 2023):** Eliminates the separate reward model and unstable RL loop completely—solving the exact KL-constrained objective in closed form with a single supervised binary-classification loss:
+
+$$
+\mathcal{L}_{\text{DPO}}(\pi_\theta; \pi_{\text{ref}}) = -\mathbb{E}_{(x, y_w, y_l)} \!\left[\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\right)\right]
+$$
+
+In plain English: DPO directly increases the relative log-probability of the preferred answer $y_w$ over the rejected answer $y_l$, scaled by $\beta$ so the model never drifts destructively far from its pre-trained knowledge.
+
+## Scaling Beyond One GPU: Data, Tensor & Pipeline Parallelism
+
+When a Transformer outgrows a single 80 GB GPU—either during training (where `FP32` AdamW optimizer states + gradients + activations demand `~16–20 bytes per parameter`, meaning a 70B model requires **>1.1 TB of VRAM** to train!) or during low-latency serving—systems engineers shard work across multiple GPUs using four complementary parallelism patterns:
+
+| Parallelism Strategy | What Gets Split Across GPUs | Communication Pattern | Best Used For |
+| :--- | :--- | :--- | :--- |
+| **Data Parallelism (DDP)** | Full model replicated on every GPU; mini-batch split across GPUs | `AllReduce` gradients after each backward pass | Models that fit on 1 GPU when scaling training throughput |
+| **FSDP / ZeRO-3** | Model weights, gradients, and optimizer states sharded across GPUs | `AllGather` weights right before each layer, `ReduceScatter` grads | Training 7B–70B+ models across multi-GPU nodes without redundant memory |
+| **Tensor Parallelism (TP)** | Individual weight matrices (`W_q, W_k, W_v, FFN`) sliced column/row-wise across GPUs | Ultra-fast intra-node `AllReduce` per layer (requires NVLink!) | **Low-latency inference** (cuts single-request latency by sharding matmuls across 2–8 GPUs) |
+| **Pipeline Parallelism (PP)** | Consecutive Transformer layers assigned to different GPUs (e.g., Layers 0–19 on GPU 0, 20–39 on GPU 1) | Point-to-point activation handoff between stages | Multi-node 70B–405B training/serving over slower inter-node networking |
+
+For real-time production serving, **Tensor Parallelism (`TP=2` or `TP=4` inside one NVLink node)** is the primary weapon for cutting single-query latency (`TTFT` and `ITL`), while running multiple independent replicas (**Data Parallelism** behind a load balancer) scales aggregate QPS cleanly as user count grows.
+
+## Next Up: Vector Similarity Geometry, LSH & HNSW
+
+Once a Transformer encoder maps your corpus into 768-dimensional vectors (Layer 7 of the stack), you immediately confront a geometric and algorithmic scaling wall: **which similarity metric should you choose, why do exact search trees collapse in 768 dimensions, and how do LSH and HNSW search millions of vectors in under 2 milliseconds?**
+
+In **Part 3**, I break down Euclidean distance, Cosine similarity, six additional geometric metrics, Approximate Nearest Neighbors (ANN), Locality Sensitive Hashing (LSH), and Hierarchical Navigable Small World (HNSW) graphs from first principles.
+
+## References
+
+- Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A. N., Kaiser, Ł., & Polosukhin, I. (2017). *Attention Is All You Need*. NeurIPS 2017.
+- Raschka, S. (2023). *Understanding and Coding the Self-Attention Mechanism of Large Language Models From Scratch*. [sebastianraschka.com](https://sebastianraschka.com/blog/2023/self-attention-from-scratch.html).
+- Pallaghy, P. K. (2023). *How Exactly Did ChatGPT Learn to Do Arithmetic?*. [Medium](https://medium.com/@paul.k.pallaghy/how-exactly-did-chatgpt-learn-to-do-arithmetic-a07d24bab4d4).
+- Turing Engineering Knowledge Base. *Natural Language Processing (NLP) Function in AI*. [turing.com/kb/natural-language-processing-function-in-ai](https://www.turing.com/kb/natural-language-processing-function-in-ai).
+- Su, J., Lu, Y., Pan, S., Murtadha, A., Wen, B., & Liu, Y. (2021). *RoFormer: Enhanced Transformer with Rotary Position Embedding* (RoPE).
+- Dao, T., Fu, D. Y., Ermon, S., Rudra, A., & Ré, C. (2022). *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*. NeurIPS 2022.
+- Ainslie, J., Lee-Thorp, J., de Jong, M., Zemlyanskiy, Y., Lebrón, F., & Sanghai, S. (2023). *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints*. EMNLP 2023.
+- Alammar, J. (2018). *The Illustrated Transformer*. [jalammar.github.io](https://jalammar.github.io/illustrated-transformer/).
+- Tuulos, V. (2022). *Effective Data Science Infrastructure*. Manning Publications.
+- Companion notebooks: [Transformers.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Transformers.ipynb) and [Generation_Basics.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Generation_Basics.ipynb).

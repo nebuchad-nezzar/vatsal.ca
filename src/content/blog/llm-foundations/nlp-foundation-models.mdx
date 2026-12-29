@@ -1,0 +1,471 @@
+---
+title: 'From Early Neural NLP (2016–2020) to Foundation Models: Pipelines, Ambiguities & AI Search'
+description: 'A deep architectural walkthrough of how language systems evolved from statistical NLP, Word2Vec, and RNN/LSTM pipelines (2016–2020) into Foundation Models—covering subword tokenization, spaCy NER/dependency parsing, and a grounded systems teardown of Perplexity.ai.'
+date: 2024-10-04
+order: 1
+listInBlog: true
+tags: ['LLM', 'NLP', 'Foundation-Models', 'spaCy', 'Neural-Networks']
+image: 'assets/banner-01-nlp.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+Try typing a multi-constraint query into a traditional keyword search engine—something like *"blue Nike golf shirt, moisture-wicking, comfortable fit, size medium, under \$70"* or *"quarterly 10-Q filings where management cut full-year gross margin guidance while increasing data-center CapEx."* Roughly half of complex web and enterprise search queries go unanswered on the first pass because inverted keyword indexes match **surface strings**, not **compositional intent**.
+
+To understand why modern Large Language Models behave the way they do—and where they still fail in institutional production—it helps to trace the exact engineering path that led here. Between 2016 and 2020, Natural Language Processing underwent three structural transitions: from sparse lexical statistics to static word embeddings (`Word2Vec` / `GloVe`), from recurrent sequence encoders (`RNN` / `LSTM` / `GRU`) to attention-based networks, and finally from task-specific supervised models to broad **Foundation Models**.
+
+In this first post of the series, I walk through that full architectural arc: why human language resists rigid rules, how early neural NLP models worked mathematically, how deterministic `spaCy` pipelines still anchor production extraction (tokenization, dependency parsing, coreference, NER), and how a modern AI-native search product like **Perplexity.ai** turns grounded retrieval into a user-facing and API-driven system.
+
+## Why Traditional Search Breaks on Complex Tasks
+
+Classic search engines assume a human user can compress a multi-step research objective into three or four keywords, scan ten ranked documents, open four tabs, and manually synthesize the answer. That assumption collapses whenever a query demands three distinct reasoning layers that inverted indexes were never designed to execute:
+
+- **Task recognition:** Determining whether the user is asking for a single factual lookup, a multi-attribute product filter, a structured financial comparison, or a synthesis across conflicting primary sources.
+- **Task decomposition:** Splitting a compound objective into ordered sub-queries—first identifying candidate entities, then fetching constraints for each entity, then reconciling contradictions across dates and units.
+- **Task prediction:** Inferring implicit constraints that the user left unstated (currency, fiscal calendar alignment, jurisdiction, sizing, or recency).
+
+Every major shift in modern NLP—from statistical taggers to Foundation Models—was driven by closing this exact gap between **matching tokens** and **resolving intent**.
+
+## The Architectural Evolution of Neural NLP (2016–2020 to Foundation Models)
+
+Looking at modern chat interfaces makes it easy to forget that less than a decade ago, every single NLP task required a separate hand-engineered pipeline, a separate labeled dataset, and a separate model architecture.
+
+![Architectural evolution of Neural NLP from pre-2016 statistical models through 2016-2020 RNNs and early Transformers to modern Foundation Models](./assets/lf00b_nlp_evolution.png)
+
+### Static Embeddings: Word2Vec and GloVe
+
+Before 2016, text was represented as sparse, high-dimensional one-hot or TF-IDF vectors where `"bond"` and `"treasury"` were completely orthogonal—zero geometric similarity. **Word2Vec** (Skip-Gram and CBOW) and **GloVe** changed that by learning dense vectors $\mathbf{v}_w \in \mathbb{R}^{300}$ such that words appearing in similar surrounding contexts occupy nearby regions of vector space.
+
+In the Skip-Gram formulation, given a center word $w_t$, the model maximizes the log-probability of predicting surrounding context words $w_{t+j}$ within window size $c$:
+
+$$
+\mathcal{J}(\theta) = \frac{1}{T} \sum_{t=1}^{T} \sum_{-c \le j \le c,\, j \ne 0} \log P(w_{t+j} \mid w_t)
+$$
+
+$$
+P(w_O \mid w_I) = \frac{\exp\bigl(\mathbf{u}_{w_O}^\top \mathbf{v}_{w_I}\bigr)}{\sum_{w=1}^{|V|} \exp\bigl(\mathbf{u}_w^\top \mathbf{v}_{w_I}\bigr)}
+$$
+
+Static embeddings unlocked vector arithmetic and semantic clustering, but they also required a clever optimization trick just to train at scale. Computing the denominator $\sum_{w=1}^{|V|} \exp(\mathbf{u}_w^\top \mathbf{v}_{w_I})$ over a 100,000-word vocabulary on *every single training step* is painfully slow ($O(|V|)$ per token). **Negative Sampling** replaced the massive softmax with a fast binary logistic objective—maximize the dot product of the true context pair $(w_I, w_O)$ while pushing down just $k = 5$ to $20$ randomly sampled noise words $w_n \sim P_n(w)$:
+
+$$
+\mathcal{L}_{\text{NEG}} = -\log \sigma(\mathbf{u}_{w_O}^\top \mathbf{v}_{w_I}) - \sum_{i=1}^{k} \mathbb{E}_{w_i \sim P_n(w)} \Bigl[\log \sigma(-\mathbf{u}_{w_i}^\top \mathbf{v}_{w_I})\Bigr]
+$$
+
+Two companion breakthroughs rounded out the static-embedding era:
+- **GloVe (Global Vectors, Pennington et al., 2014):** Instead of sliding a local window one step at a time, GloVe factorized the entire corpus word-word co-occurrence matrix $X_{ij}$ directly using weighted least squares:
+
+$$
+\mathcal{J}_{\text{GloVe}} = \sum_{i,j=1}^{|V|} f(X_{ij}) \bigl(\mathbf{w}_i^\top \tilde{\mathbf{w}}_j + b_i + \tilde{b}_j - \log X_{ij}\bigr)^2
+$$
+
+- **FastText (Bojanowski et al., 2017):** Represented every word as the sum of its character $n$-gram embeddings (e.g., `"yields"` → `"<yi"`, `"yie"`, `"iel"`, `"eld"`, `"lds"`, `"ds>"`), allowing the model to synthesize reasonable vectors even for unseen morphological variants or misspellings.
+
+Yet every static embedding method—Word2Vec, GloVe, and FastText alike—suffered from the same fundamental flaw: **polysemy**. Every occurrence of `"bank"`—whether *"central bank policy"* or *"river bank erosion"*—collapsed into the exact same static vector. Context was thrown away at lookup time.
+
+### The 2016–2018 Neural Era: RNNs, LSTMs, Vanishing Gradients & Early Attention
+
+To model word order and sentence-level context, the 2016–2018 generation of neural NLP relied on **Recurrent Neural Networks (RNNs)** and gated variants (**LSTMs** and **GRUs**). An RNN processes tokens sequentially from left to right, updating a rolling hidden state $\mathbf{h}_t$:
+
+$$
+\mathbf{h}_t = \tanh\bigl(W_{hh} \mathbf{h}_{t-1} + W_{xh} \mathbf{x}_t + \mathbf{b}_h\bigr)
+$$
+
+Why did plain RNNs forget words from 30 tokens earlier? Look at what happens during **Backpropagation Through Time (BPTT)** when you differentiate a loss $\mathcal{L}_T$ at step $T$ with respect to an earlier hidden state $\mathbf{h}_t$:
+
+$$
+\frac{\partial \mathcal{L}_T}{\partial \mathbf{h}_t} = \frac{\partial \mathcal{L}_T}{\partial \mathbf{h}_T} \prod_{k=t+1}^{T} \frac{\partial \mathbf{h}_k}{\partial \mathbf{h}_{k-1}} = \frac{\partial \mathcal{L}_T}{\partial \mathbf{h}_T} \prod_{k=t+1}^{T} W_{hh}^\top \, \text{diag}\bigl(1 - \mathbf{h}_k^2\bigr)
+$$
+
+Because the exact same recurrent matrix $W_{hh}$ is multiplied $T - t$ times in a row, its largest eigenvalue (spectral radius $\rho(W_{hh})$) dominates exponentially:
+- If $\rho(W_{hh}) < 1$, the gradient shrinks exponentially toward **`0`** (**vanishing gradients**) — the network literally cannot learn long-range dependencies across paragraphs.
+- If $\rho(W_{hh}) > 1$, the gradient blows up toward **`∞`** (**exploding gradients**) — forcing engineers to clip gradient norms aggressively.
+
+**LSTMs** (and the lighter **GRU**) solved vanishing gradients by adding an uninterrupted additive memory highway—the cell state $\mathbf{c}_t$—regulated by three learned sigmoid gates: forget ($\mathbf{f}_t$), input ($\mathbf{i}_t$), and output ($\mathbf{o}_t$):
+
+$$
+\mathbf{f}_t = \sigma(W_f [\mathbf{h}_{t-1}, \mathbf{x}_t] + \mathbf{b}_f), \qquad
+\mathbf{i}_t = \sigma(W_i [\mathbf{h}_{t-1}, \mathbf{x}_t] + \mathbf{b}_i)
+$$
+
+$$
+\mathbf{c}_t = \mathbf{f}_t \odot \mathbf{c}_{t-1} + \mathbf{i}_t \odot \tanh(W_c [\mathbf{h}_{t-1}, \mathbf{x}_t] + \mathbf{b}_c), \qquad
+\mathbf{h}_t = \mathbf{o}_t \odot \tanh(\mathbf{c}_t)
+$$
+
+Even with LSTMs, early **Seq2Seq** encoder-decoder models tried to cram an entire 60-word sentence into a single fixed-width vector $\mathbf{h}_T$ before passing it to the decoder. **Bahdanau Additive Attention (2015)** and **Luong Multiplicative Attention (2015)** broke that fixed-vector bottleneck by letting the decoder compute a dynamic weighted sum $\mathbf{c}_t = \sum_i \alpha_{ti} \mathbf{h}_i$ over *all* encoder hidden states at every decoding step:
+
+$$
+e_{ti} = \mathbf{v}_a^\top \tanh\bigl(W_a \mathbf{s}_{t-1} + U_a \mathbf{h}_i\bigr), \qquad
+\alpha_{ti} = \frac{\exp(e_{ti})}{\sum_{j=1}^{T_x} \exp(e_{tj})}
+$$
+
+That attention bridge worked so well that researchers asked the obvious follow-up question in 2017: *if attention already connects every token directly to every other token, why keep the slow sequential RNN recurrence at all?*
+
+Even with gating and Bahdanau attention, recurrent architectures hit two structural walls that forced the move to Transformers:
+
+1. **Sequential compute bottleneck:** Computing $\mathbf{h}_{500}$ strictly requires finishing $\mathbf{h}_{499}$ first, starving massively parallel GPUs during pre-training on billion-token corpora.
+2. **Information compression bottleneck:** Cramming an entire multi-paragraph document into a rolling hidden state loses sharp entity and numerical details long before the end of the sequence.
+
+### 2018–2020: Contextual Representations (`ELMo`) to Foundation Models
+
+The pivotal bridge between RNNs and modern LLMs happened in 2018 with **ELMo (Embeddings from Language Models)**, which ran deep bidirectional LSTMs to produce *context-dependent* word vectors—so `"bank"` in *"central bank"* and `"bank"` in *"river bank"* finally received completely different vectors! Months later, **BERT** and **GPT** replaced the LSTM backbone with stacked **Transformer** layers, unlocking massive parallel GPU pre-training across billions of web, book, and code tokens.
+
+Between 2018 and 2020, three scaling shifts turned narrow neural NLP into the **Foundation Model** paradigm:
+1. **Self-supervised pre-training replaces manual labeling:** Instead of paying annotators to label 100,000 examples for every new task, a single model learns syntax, world knowledge, and reasoning directly from unlabeled text.
+2. **One backbone, many heads (or prompts):** Rather than maintaining separate models for NER, sentiment, summarization, and QA, one pre-trained foundation model adapts across all of them.
+3. **Emergent in-context learning (GPT-3, 2020):** Past tens of billions of parameters, simply placing 3–5 examples inside the prompt lets the model solve new tasks with zero gradient updates.
+
+Keeping the taxonomy crisp matters when designing production systems:
+
+- **Narrow Machine Learning Models:** Trained on task-specific labeled datasets (credit scoring, churn classification, demand forecasting).
+- **Foundation Models:** Broadly pre-trained base models (across text, code, images, speech, or structured signals) via self-supervised learning at scale so one backbone can be adapted to Q&A, sentiment, extraction, summarization, and instruction following.
+- **Large Language Models (LLMs):** The text-and-code-centric subset of Foundation Models, characterized by deep transformer blocks, millions to hundreds of billions of learned parameters, and next-token probability estimation over massive corpora.
+- **Private-Cloud Adaptation:** Pairing a foundation backbone with proprietary domain data inside a controlled security perimeter—so institutional context never leaks into public training sets.
+
+## Why Human Language Resists Rigid Rules: Three Ambiguities
+
+Natural language is fundamentally underspecified. Unlike SQL or C++, the same surface string can map to completely different underlying meanings depending on syntax, world knowledge, and discourse history. Classical and neural NLP systems both have to resolve **three distinct classes of ambiguity**:
+
+### Lexical Ambiguity
+
+A single word carries multiple dictionary senses or parts of speech. In finance, *"call"* can be a verb (*"management will call the bond"*), an options derivative (*"long 500-strike calls"*), or an earnings event (*"the Q3 call"*). *"Yield"* means Treasury return in fixed income, crop output in commodities, and a generator keyword in Python. Without surrounding context, a token ID alone is ambiguous.
+
+### Syntactic Ambiguity
+
+Even when every word's meaning is clear, a sentence can admit multiple valid grammatical parse trees. Consider the classic example:
+
+> *"Visiting relatives can be boring."*
+
+Under one parse tree, *"visiting"* is a gerund head (the *activity* of traveling to visit relatives is boring). Under a second equally valid parse tree, *"visiting"* is a participial adjective modifying *"relatives"* (relatives who are currently visiting are boring). In financial headlines—*"Analyst upgrades bank after rate cut warning"*—misattaching a prepositional phrase flips the causal chain completely.
+
+### Semantic Ambiguity
+
+Even with a single unambiguous parse tree, the compositional meaning can remain ambiguous: *"Mary knows a little French"* can mean she speaks elementary French or that she is acquainted with a short French person. Resolving semantic ambiguity requires pragmatic world knowledge and discourse context—precisely where large pre-trained language models dramatically outperformed rule-based parsers.
+
+## How Natural Language Processing Functions in Production AI
+
+A common misconception is that LLMs made classical NLP obsolete. In real production AI systems, **Natural Language Understanding (NLU)**, **Natural Language Generation (NLG)**, and **Natural Language Translation (NLT)** still rely on a layered pipeline of specialized linguistic functions. Many of these deterministic steps run in microseconds on CPU and serve as fast pre-processing, metadata-extraction, and guardrail layers *before* an expensive LLM call is ever triggered.
+
+### Subword Tokenization: BPE, WordPiece, SentencePiece, and Unigram
+
+Every language model begins by breaking raw Unicode text into discrete tokens. Whitespace splitting fails immediately on punctuation, contractions, tickers, and compound technical terms—mapping every unseen string to an `<UNK>` token and permanently destroying information.
+
+Modern NLP solved the out-of-vocabulary problem with **subword tokenization**:
+
+- **Byte-Pair Encoding (BPE):** Starts from individual characters (or raw UTF-8 bytes in GPT-family models) and iteratively merges the most frequent adjacent symbol pairs until reaching a target vocabulary size (e.g., 50K–100K tokens).
+- **WordPiece (used by BERT):** Similar bottom-up merging, but selects the merge pair $(a, b)$ that maximizes training-corpus likelihood rather than raw frequency: $\frac{\text{count}(ab)}{\text{count}(a) \cdot \text{count}(b)}$.
+- **Unigram & SentencePiece:** Starts with a large seed vocabulary and iteratively prunes subwords that minimally increase corpus negative log-likelihood; SentencePiece operates directly on raw Unicode streams without assuming space-delimited words (essential for CJK languages and mixed-script filings).
+
+![Subword tokenization fertility ratios and out-of-vocabulary rates across prose, SEC filings, tickers, and code](./assets/lf00_subword_tokenization.png)
+
+The chart highlights a critical production trade-off: subword tokenizers drive the **out-of-vocabulary rate to 0.0%** across every domain, but rare domain strings—like options OCC symbols (`NVDA250117C00140000`), CUSIPs, or dense SQL—split into **1.6×–2.3× more tokens per word** than ordinary English prose. That "token fertility" directly inflates latency, KV-cache consumption, and API cost on financial workloads.
+
+#### Building a Minimal Byte-Pair Encoding (BPE) Trainer From Scratch
+
+Understanding BPE takes 25 lines of Python. Start by splitting words into individual characters, count every adjacent symbol pair across the corpus, merge the single most frequent pair into a new token, and repeat:
+
+```python
+from collections import Counter
+
+def train_bpe(corpus: list[str], num_merges: int = 8):
+    # Represent each word as a tuple of characters + end-of-word marker
+    vocab = Counter(tuple(list(word) + ["</w>"]) for word in corpus)
+    merges = []
+
+    for step in range(num_merges):
+        pairs = Counter()
+        for word, freq in vocab.items():
+            for i in range(len(word) - 1):
+                pairs[(word[i], word[i + 1])] += freq
+        if not pairs:
+            break
+        best_pair = pairs.most_common(1)[0][0]
+        merges.append(best_pair)
+        merged_tok = "".join(best_pair)
+
+        # Replace all occurrences of best_pair across the vocabulary
+        new_vocab = Counter()
+        for word, freq in vocab.items():
+            out, i = [], 0
+            while i < len(word):
+                if i < len(word) - 1 and (word[i], word[i + 1]) == best_pair:
+                    out.append(merged_tok)
+                    i += 2
+                else:
+                    out.append(word[i])
+                    i += 1
+            new_vocab[tuple(out)] += freq
+        vocab = new_vocab
+    return merges, vocab
+
+corpus = ["yield", "yields", "yielding", "bond", "bonds", "yield", "bonds"]
+merges, final_vocab = train_bpe(corpus, num_merges=6)
+print("Learned BPE merges:", merges)
+```
+
+Notice why BPE is so effective on financial English: frequent roots (`"yield"`, `"bond"`) and suffixes (`"s</w>"`, `"ing</w>"`) quickly merge into single atomic tokens, while any brand-new ticker or compound term gracefully falls back to clean character-level pieces—never `<UNK>`.
+
+#### Concrete Comparison: How Different Tokenizers Split Financial Strings
+
+Seeing real strings split side by side makes token fertility immediately concrete:
+
+| Input String | Whitespace Split | WordPiece (`bert-base`) | Byte-Level BPE (`cl100k` / GPT) | Why It Matters in Production |
+| :--- | :--- | :--- | :--- | :--- |
+| `"EBITDA margin"` | `["EBITDA", "margin"]` (`<UNK>` risk) | `["eb", "##it", "##da", "margin"]` (4) | `["EB", "IT", "DA", " margin"]` (4) | Domain acronyms fragment into 3–4 subwords unless frequent in pre-training |
+| `"NVDA250117C00140000"` | `["<UNK>"]` (total loss) | 9–11 WordPiece fragments | 7–8 BPE numeric chunks | OCC option symbols explode token counts and break exact substring arithmetic |
+| `"$1,450.25M"` | `["<UNK>"]` | `["$", "1", ",", "450", ".", "25", "##m"]` (7) | `["$", "1", ",", "450", ".", "25", "M"]` (7) | Punctuation + digit splits explain why LLMs stumble on raw unformatted tables |
+| `"10-Q filing"` | `["10-Q", "filing"]` | `["10", "-", "q", "filing"]` (4) | `["10", "-", "Q", " filing"]` (4) | Hyphenated regulatory IDs need exact lexical (BM25) matching alongside embeddings |
+
+### Choosing the Right Tool: Classical NLP vs. Fine-Tuned Encoder vs. Foundation LLM
+
+One of the highest-leverage engineering habits I developed building financial text pipelines is resisting the urge to throw a 70B LLM at every text problem. Matching the model tier to the task complexity cuts cost by 100×–1,000× and slashes latency from seconds down to milliseconds:
+
+| Task | Best Tool | Typical Latency | Cost per 1M Docs | Why This Tier Wins |
+| :--- | :--- | :---: | :---: | :--- |
+| **PII Redaction, Dates, Tickers, Negation** | `spaCy` + Deterministic Rules | `0.5–2 ms` | `< $1` (CPU) | Zero hallucination, exact character offsets, deterministic unit tests |
+| **Headline Sentiment / Routing / Spam** | Fine-Tuned `BERT` / `DeBERTa` (110M) | `4–12 ms` (GPU) | `~$5–$15` | Calibrated class probabilities, fits on tiny GPUs, zero prompt-injection risk |
+| **Semantic Search & Clustering** | Bi-Encoder (`BGE` / `MPNet`) + `BM25` | `5–20 ms` | `~$10–$30` | Pre-computed offline embeddings; millisecond retrieval over millions of chunks |
+| **Multi-Doc Synthesis & Complex Q&A** | Foundation LLM + Grounded RAG | `400–2,000 ms` | `$500–$5,000+` | Only tier capable of cross-document reasoning, task decomposition, and prose synthesis |
+
+Notice how each tier feeds the next rather than competing with it: deterministic `spaCy` cleans and tags incoming filings, dense/lexical retrieval narrows 10 million chunks down to the 8 most relevant passages, and the foundation model synthesizes only those 8 verified passages.
+
+### The Core Classical NLP Task Stack
+
+Once tokenized, a classical NLU pipeline extracts progressively richer structure across twelve canonical tasks:
+
+| NLP Task | What It Produces | Concrete Institutional / Financial Use Case |
+| :--- | :--- | :--- |
+| **Tokenization** | Subword or word token spans | Exact context-window budgeting and lexical index ingestion |
+| **POS Tagging** | Grammatical category (`NOUN`, `VERB`, `ADJ`) | Disambiguating verb vs. noun forms (*"call"*, *"put"*, *"short"*) |
+| **Word Sense Disambiguation** | Context-conditioned dictionary sense | Separating *"bank"* (institution) from non-financial senses |
+| **Dependency Parsing** | Directed `Head → Dependent` arcs (`NSUBJ`, `DOBJ`) | Extracting *who* acquired *whom* in M&A wire headlines |
+| **Syntactic Parsing** | Hierarchical phrase/clause trees (NP, VP) | Detecting negation scope (*"did not cut guidance"*) |
+| **Semantic Analysis** | Shallow slot-filling or formal logical forms | Mapping unstructured earnings text to structured event schemas |
+| **Coreference Resolution** | Entity chains linking pronouns to canonical nouns | Resolving *"the Company"* or *"it"* back to the named issuer 3 paragraphs earlier |
+| **Named Entity Recognition (NER)** | Typed entity spans (`ORG`, `PERSON`, `DATE`, `MONEY`, `PERCENT`) | Tagging issuers, dates, and basis-point moves for metadata filtering |
+| **Text Representation** | Dense vectors, BoW, or topic distributions | Document clustering, similarity search, and downstream ML features |
+| **Text Classification** | Discrete category probabilities | Routing support tickets, news sentiment, or compliance flags |
+| **Natural Language Generation** | Extractive or abstractive summaries & QA spans | Executive daily digests and structured research briefs |
+| **Multimodal NLP** | Grounding text against tables, charts, or images | Parsing PDF financial charts alongside footnote text |
+
+### Deterministic Extraction in Practice: The `spaCy` Pipeline
+
+In Python, **spaCy** compiles the core NLU chain—`Raw Text → Tokenizer → POS Tagger → Dependency Parser → NER Engine → Doc`—into a Cython-accelerated pipeline capable of processing thousands of sentences per second on standard CPUs with zero GPU cost.
+
+![Deterministic spaCy NLP pipeline showing tokenization, POS tagging, dependency arcs, and NER entity spans on a financial sentence](./assets/lf00c_spacy_pipeline.png)
+
+Here is how I wire `spaCy` to extract structured entity metadata and syntactic subject-action-magnitude triples from financial news before indexing documents into a retrieval store:
+
+```python
+import spacy
+
+nlp = spacy.load("en_core_web_sm")
+text = (
+    "On February 16, 10-year Treasury yields jumped 9 percent after "
+    "Federal Reserve officials signaled higher rates."
+)
+
+doc = nlp(text)
+
+# 1. Named Entity Recognition (NER) for structured metadata filters
+entities = [(ent.text, ent.label_, ent.start_char, ent.end_char) for ent in doc.ents]
+for span, label, start, end in entities:
+    print(f"NER | {label:8s} | {span} [{start}:{end}]")
+
+# 2. Dependency Parsing: extract ROOT verb and its nominal subject
+for token in doc:
+    if token.dep_ == "ROOT":
+        subjects = [child.text for child in token.children if child.dep_ == "nsubj"]
+        print(f"EVENT | action={token.lemma_} | subjects={subjects}")
+```
+
+In a real production architecture, deterministic NER and dependency parsing act as a **high-speed front filter**: they strip PII, tag document dates and issuer entities for hard SQL/metadata filtering, and catch exact negation scopes without burning 500 ms and thousands of tokens on an LLM call.
+
+#### Negation-Aware Financial Event Extraction With `spaCy`
+
+One of the classic pitfalls of naive keyword sentiment models is **negation blindness**: *"Management did not cut full-year margin guidance"* contains both `"cut"` and `"guidance"`, causing a bag-of-words scorer to flag it as negative. Walking the dependency tree from the root verb solves this deterministically in microseconds:
+
+```python
+import spacy
+from dataclasses import dataclass
+
+@dataclass
+class FinancialEvent:
+    subject: str
+    action: str
+    negated: bool
+    object_phrase: str
+    entities: list[tuple[str, str]]
+
+def extract_financial_events(text: str, nlp) -> list[FinancialEvent]:
+    doc = nlp(text)
+    events = []
+    for sent in doc.sents:
+        root = sent.root
+        negated = any(child.dep_ == "neg" for child in root.children)
+        subjects = [
+            " ".join(t.text for t in c.subtree)
+            for c in root.children if c.dep_ in ("nsubj", "nsubjpass")
+        ]
+        objects = [
+            " ".join(t.text for t in c.subtree)
+            for c in root.children if c.dep_ in ("dobj", "attr", "prep")
+        ]
+        ents = [(e.text, e.label_) for e in sent.ents]
+        events.append(FinancialEvent(
+            subject=subjects[0] if subjects else "",
+            action=root.lemma_,
+            negated=negated,
+            object_phrase=" | ".join(objects),
+            entities=ents,
+        ))
+    return events
+
+nlp = spacy.load("en_core_web_sm")
+headlines = [
+    "Management did not cut full-year margin guidance despite higher tariffs.",
+    "The Federal Reserve raised benchmark rates by 50 basis points on Wednesday.",
+]
+for h in headlines:
+    print(extract_financial_events(h, nlp))
+```
+
+Notice how clean the structural contrast is: `negated=True` immediately flips `"cut"` from bearish to neutral/reassuring, while `entities` pulls `("The Federal Reserve", "ORG")`, `("50 basis points", "QUANTITY")`, and `("Wednesday", "DATE")` for structured database indexing.
+
+### Classical Text Representations Before Neural Embeddings
+
+Before dense 768-dimensional embeddings took over, NLP engineers represented documents numerically using three classical statistical families that still appear inside hybrid search and topic discovery today:
+
+1. **Bag-of-Words (BoW) & Character/Word N-Grams:** Counts unigrams (`"rate"`) and bigrams (`"rate cut"`, `"not cut"`) into a sparse $|V|$-dimensional vector. Bigrams capture local phrases and negation at the cost of exploding vocabulary dimensionality $O(|V|^2)$.
+2. **Pointwise Mutual Information (PMI):** Measures how much more frequently two words $(w_1, w_2)$ co-occur than expected by chance—identifying true multi-word financial collocations like `"yield curve"` or `"credit spread"`:
+
+$$
+\text{PMI}(w_1, w_2) = \log\!\left(\frac{P(w_1, w_2)}{P(w_1)\, P(w_2)}\right)
+$$
+
+3. **Latent Dirichlet Allocation (LDA) Topic Modeling:** A generative probabilistic model representing each document as a mixture of $K$ latent topics ($\theta_d \sim \text{Dirichlet}(\alpha)$) and each topic as a probability distribution over words ($\phi_k \sim \text{Dirichlet}(\beta)$). While dense clustering (like BERTopic) largely replaced LDA on short text, LDA remains fast and interpretable for broad thematic tagging over massive historical filing archives.
+
+<Callout variant="tip">
+**Hybrid rule for production AI:** Never pay LLM latency and nondeterminism for a task that a deterministic `spaCy` pipeline or regex can solve at 99% precision in under 2 milliseconds. Reserve the foundation model for synthesis, cross-document reasoning, and ambiguous intent resolution.
+</Callout>
+
+## Product & API Teardown: Perplexity.ai
+
+Architecture only becomes real when you inspect how it translates into a live product. **Perplexity.ai** is one of the cleanest real-world demonstrations of replacing traditional ten-blue-link keyword search with grounded retrieval + foundation-model synthesis. Analyzing it across four product-engineering lenses reveals exactly where modern AI search excels—and where institutional gaps remain wide open.
+
+### What Works Brilliantly
+
+- **Answer-first synthesis with inline provenance:** Instead of forcing the user to open six browser tabs and stitch together fragmented facts, Perplexity decomposes the query, runs live retrieval, and streams a unified answer with clickable inline source badges.
+- **Stateful multi-turn refinement:** Treating search as a conversational thread lets a researcher start broad (*"What drove the Q3 margin compression?"*) and drill down (*"Compare that against their 2022–2023 CapEx guidance"*) without rebuilding query context from scratch.
+- **Scoped retrieval modes:** Letting users narrow the retrieval index (academic papers, web, filings) cuts noise before the generator ever sees the context window.
+
+### What Breaks or Needs to Change
+
+- **The citation-to-claim verification gap:** Placing `[2]` at the end of a sentence proves that Source 2 was retrieved—it does **not** guarantee that Source 2 actually supports the specific number, sign, or causal claim the model synthesized. Under subtle hallucination, the citation creates *false confidence*, which is more dangerous in finance than an uncited guess.
+- **Flat source authority:** In default web search, an audited 10-K filing, a peer-reviewed journal paper, and an anonymous SEO blog post often sit side-by-side in the citation carousel with identical visual authority.
+- **Opaque retrieval coverage & freshness:** When a key fact is missing from the answer, the user cannot tell whether the crawler hasn't indexed the latest release, whether the reranker dropped it, or whether the generator ignored it inside a long context window.
+
+### If I Rebuilt It From Scratch: Keep, Delete, Add
+
+- **Keep:** Sub-second streaming synthesis, inline clickable provenance, and low-friction multi-turn follow-up threads.
+- **Delete:** Conversational throat-clearing, unranked content-farm domains on technical/financial queries, and opaque "trust me" summaries without verbatim source quotes.
+- **Add:**
+  1. **Hover-to-verify verbatim spans:** Hovering any inline citation highlights the exact verbatim sentence from the underlying source document alongside a lightweight entailment score (supported / partial / contradicted).
+  2. **Explicit source-tier hierarchy:** Visual separation between *Primary* (SEC filings, central bank releases, official docs, arXiv), *Secondary* (institutional research, reputable journalism), and *Commentary* (blogs, forums).
+  3. **Reproducible research snapshots:** A one-click frozen snapshot capturing the exact query, timestamp, retrieved document hashes, and structured CSV/JSON table exports so any memo can be audited six months later.
+
+### Building Institutional Products on Top of a Grounded Search API
+
+Imagine wrapping Perplexity's core engine behind a deterministic REST endpoint—`POST /v1/grounded-search` accepting `{ query, domain_allowlist, date_range, output_schema }` and returning `{ answer, citations: [{ url, published_at, verbatim_span, confidence }] }`. Four high-leverage institutional products become immediately buildable on top of that single primitive:
+
+1. **Automated Pre-Market Macro & Earnings Diff Engine:** Runs scheduled queries across a portfolio watchlist every morning at 6:30 AM, diffing new guidance, management commentary, and consensus revisions against the prior day's frozen snapshot—flagging only material deltas with primary-source citations.
+2. **Investment Memo Fact-Check & Red-Team Auditor:** Splits an analyst's draft memo into atomic factual claims, fires each claim through the grounded API against primary filings and regulatory releases, and highlights unsupported numbers or stale dates before investment committee review.
+3. **Live Supply-Chain & Entity Risk Graph:** Pairs deterministic `spaCy` NER with grounded API enrichment to monitor suppliers, litigation filings, sanctions updates, and executive departures across every name in a credit or equity book.
+4. **Compliance-Grade Research Audit Logs:** Automatically persists the exact prompt, source URLs, timestamps, and verbatim evidence passages alongside every AI-assisted research output—turning ad-hoc LLM search into an auditable institutional record.
+
+### Latency Budget & Pipeline Anatomy of a Grounded Search Engine
+
+When you dissect a Perplexity-style answer engine into its systems components, you quickly see why **engineering latency and retrieval quality**—not just swapping in a larger base LLM—determines whether the product feels magical or sluggish:
+
+| Pipeline Stage | Typical Latency Budget | Core Engineering Responsibility |
+| :--- | :---: | :--- |
+| **1. Query Classification & Rewrite** | `40–80 ms` | Detect intent, expand ambiguous acronyms (`"Fed"`, `"10Y"`), decompose multi-hop constraints into 2–4 parallel sub-queries |
+| **2. Hybrid Retrieval (BM25 + Dense + Web)** | `80–180 ms` | Execute parallel lexical + vector lookups across fresh web indices, primary filings, and proprietary research stores |
+| **3. Cross-Encoder Reranking & Dedup** | `60–120 ms` | Score top-50 candidate passages jointly against the query, drop SEO duplicates, enforce source-tier authority weights |
+| **4. Grounded Streaming Generation** | `200–400 ms TTFT` | Stream synthesized answer with mandatory `[k]` citation pointers constrained to the top-8 verified passages |
+| **5. Async Citation Entailment Check** | `Out-of-band / ~90 ms` | Verify that each cited passage actually entails the numeric and causal claims attached to it; flag unsupported spans |
+
+Notice that **time-to-first-token (TTFT)** stays around `450–750 ms` *only* because retrieval, reranking, and query expansion run in parallel with aggressive caching and fast smaller reranker models—never waiting sequentially on a single slow frontier LLM to browse ten pages one by one!
+
+### Designing a Clean Grounded Search API Contract
+
+If I were exposing this capability internally to quantitative researchers or analysts, I would enforce a strict typed JSON schema so downstream scripts and dashboards can consume verified research without brittle regex scraping:
+
+```json
+{
+  "query": "Summarize Q3 gross margin guidance changes across US semiconductor names",
+  "constraints": {
+    "date_from": "2024-09-01",
+    "source_tiers": ["sec_filings", "earnings_transcripts", "reputable_wire"],
+    "require_verbatim_quotes": true
+  },
+  "response": {
+    "summary": "...",
+    "claims": [
+      {
+        "statement": "Management guided Q4 gross margin down 60 bps due to ramp costs.",
+        "citation_id": "src_02",
+        "verbatim_quote": "We expect Q4 gross margin to moderate by roughly 60 basis points...",
+        "entailment_score": 0.96,
+        "source_tier": "earnings_transcripts",
+        "published_at": "2024-10-03T20:15:00Z"
+      }
+    ],
+    "retrieval_snapshot_hash": "sha256:9f84b2c1..."
+  }
+}
+```
+
+That single `retrieval_snapshot_hash` plus `verbatim_quote` transforms generative search from a casual consumer toy into a **deterministic, reproducible institutional research primitive**.
+
+### How to Evaluate a Grounded AI Search Product
+
+Shipping an AI search engine without automated evaluation is flying blind. Across both consumer tools like Perplexity and internal institutional research engines, four quantitative metrics separate a trustworthy answer engine from a polished hallucination machine:
+
+1. **Context Recall@K:** Did the retrieval stage actually fetch the primary document containing the ground-truth answer inside the top-$K$ passages? If Context Recall is `0.70`, no prompt engineering on Earth can push final accuracy above `70%`.
+2. **Citation Precision (Entailment Rate):** Out of all claims carrying an inline `[k]` badge, what fraction are *strictly entailed* by the exact text of source `k`?
+
+$$
+\text{Citation Precision} = \frac{\text{Number of Claims Entailed by Cited Source}}{\text{Total Cited Claims in Response}}
+$$
+
+3. **Faithfulness (Hallucination Rate):** What fraction of atomic factual claims in the generated synthesis are supported by the retrieved context window (as opposed to parametric memory guesses or fabricated numbers)?
+4. **End-to-End `p95` Time-to-First-Token (TTFT):** Users abandon search products that stall for 4 seconds before streaming. Measuring `p95` TTFT alongside Citation Precision forces engineers to balance retrieval depth, reranker size, and prompt budget against real human patience.
+
+### From Classical NLP to Production AI Systems: Key Takeaways
+
+Looking across the full 2016–2024 progression covered in this post, four engineering lessons carry directly into every subsequent layer of the stack:
+
+- **Context resolves ambiguity, not bigger dictionaries:** Lexical, syntactic, and semantic ambiguities only yielded once models moved from static word lookups (`Word2Vec`) to contextualized representations (`ELMo` → `Transformers`).
+- **Tokenization is an economic and geometric decision:** Subword tokenizers (`BPE`, `WordPiece`, `SentencePiece`) eliminate `<UNK>` tokens completely, but domain-heavy financial strings expand by 1.6×–2.3×—directly inflating context budgets and inference bills.
+- **Deterministic NLP and Foundation Models belong together:** Fast CPU `spaCy` pipelines handle entity tagging, PII stripping, and negation checks in under 2 ms, letting expensive foundation models focus strictly on cross-document synthesis.
+- **Provenance is the product:** In grounded AI search, an uncited fluent answer is a liability; verbatim evidence spans, source-tier hierarchies, and immutable retrieval snapshots are what earn institutional trust.
+
+## Moving Under the Hood: Inside the Transformer
+
+Classical NLP gave us the vocabulary of language structure—tokenization, parsing, entities, and ambiguity. Foundation models unified those tasks inside a single scalable neural architecture, and products like Perplexity demonstrated how retrieval turns fluent generation into grounded research.
+
+In **Part 2** of this series, I open the black box of the **Transformer** itself: coding scaled dot-product, causal, and multi-head self-attention from scratch in PyTorch, examining why LLMs approximate arithmetic statistically rather than symbolically, fine-tuning a 109.5M-parameter `bert-base-uncased` model, and mapping where LLMs actually fit inside an 8-layer production ML system.
+
+## References
+
+- Mikolov, T., Chen, K., Corrado, G., & Dean, J. (2013). *Efficient Estimation of Word Representations in Vector Space* (Word2Vec). ICLR 2013.
+- Hochreiter, S., & Schmidhuber, J. (1997). *Long Short-Term Memory*. Neural Computation, 9(8), 1735–1780.
+- Bahdanau, D., Cho, K., & Bengio, Y. (2015). *Neural Machine Translation by Jointly Learning to Align and Translate*. ICLR 2015.
+- Sennrich, R., Haddow, B., & Birch, A. (2016). *Neural Machine Translation of Rare Words with Subword Units* (BPE). ACL 2016.
+- Bommasani, R., et al. (2021). *On the Opportunities and Risks of Foundation Models*. Stanford CRFM.
+- Turing Engineering Knowledge Base. *Natural Language Processing (NLP) Function in AI*. [turing.com/kb/natural-language-processing-function-in-ai](https://www.turing.com/kb/natural-language-processing-function-in-ai).
+- Honnibal, M., & Montani, I. (2017). *spaCy 2: Natural language understanding with Bloom embeddings, convolutional neural networks and incremental parsing*.
+- Companion repository: [nebuchad-nezzar/Large-Language-Models](https://github.com/nebuchad-nezzar/Large-Language-Models).

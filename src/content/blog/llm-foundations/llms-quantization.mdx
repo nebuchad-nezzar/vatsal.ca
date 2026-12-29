@@ -1,0 +1,805 @@
+---
+title: 'LLMs Quantization'
+description: 'A complete, intuitive, visual-first guide to LLM quantization—covering IEEE 754 bit layouts, SQNR, worked Absmax and Zero-Point math, outliers, calibration, LLM.int8(), SmoothQuant, GPTQ, AWQ, QLoRA NF4 double quantization, GGUF K-Quants, BitNet 1.58-bit, QAT with STE, and KV-cache compression.'
+date: 2024-10-20
+order: 5
+listInBlog: true
+tags: ['LLM', 'Quantization', 'Inference', 'Systems', 'Deep-Learning']
+image: 'assets/banner-quantization.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+Load a 70-billion-parameter language model in standard 32-bit floating point (`FP32`) and the raw weights alone demand **280 GB of GPU memory**—before you allocate a single byte for the KV-cache, intermediate activations, or concurrent users. Even an 80 GB NVIDIA H100 cannot hold a third of it.
+
+Compress those exact same weights down to **4-bit quantization** (`AWQ` or `GGUF Q4_K_M`) and two remarkable things happen at the same time. First, the model's weight footprint drops from **280 GB down to ~38–42 GB**, fitting comfortably onto a single 48 GB GPU with headroom left for long context. Second, **token generation speeds up 3× to 4×**—because autoregressive LLM decode is memory-bandwidth-bound, meaning every byte you avoid hauling across GPU High-Bandwidth Memory (HBM) translates directly into more tokens per second.
+
+Yet if you round weights naively, a 70B reasoning engine collapses into repetitive gibberish in seconds. Quantization is not blunt truncation; it is a clean, intuitive geometric mapping from high-precision continuous numbers onto compact discrete grids. In this fifth post of the series, I walk visually and step by step through the complete mechanics of modern LLM quantization—starting from raw IEEE 754 bits and worked numerical examples, all the way through calibration, `LLM.int8()`, `SmoothQuant`, `GPTQ`, `AWQ`, `QLoRA` Double Quantization, `GGUF` K-Quants, `BitNet` 1.58-bit ternary weights, Quantization-Aware Training (`QAT`), and `KV-Cache` compression.
+
+## Why Quantization Works: The Memory Wall & The Bandwidth Wall
+
+Every Large Language Model is a massive stack of linear projections—weight matrices $W$ multiplying incoming token activations $X$. If a model has $P$ parameters and each parameter occupies $b$ bits in memory, the static memory required just to hold the weights is:
+
+$$
+\text{VRAM}_{\text{weights}} = P \times \frac{b}{8} \quad \text{bytes}
+$$
+
+To make that concrete, take a 70-billion-parameter model ($P = 70 \times 10^9$):
+
+- **FP32 (32 bits / 4 bytes):** $70 \times 10^9 \times 4 = \mathbf{280\text{ GB}}$
+- **FP16 or BF16 (16 bits / 2 bytes):** $70 \times 10^9 \times 2 = \mathbf{140\text{ GB}}$
+- **FP8 or INT8 (8 bits / 1 byte):** $70 \times 10^9 \times 1 = \mathbf{70\text{ GB}}$
+- **INT4 (4 bits / 0.5 bytes):** $70 \times 10^9 \times 0.5 = \mathbf{35\text{ GB}}$ *(plus ~3–7 GB for group scale factors and unquantized output layers)*
+
+In practice, you also add roughly 15–20% overhead for CUDA runtime buffers, activation scratchpads, and the KV-cache. That is why a 70B model in `FP16` needs at least two 80 GB GPUs (`2 × 80 GB = 160 GB`), whereas the same model in 4-bit fits cleanly on a single 48 GB card (`L40S` / `A6000`) or a 64 GB Apple Silicon laptop.
+
+### The Memory-Bandwidth Wall During Decode
+
+Fitting a model into VRAM is only half the story. The deeper reason quantization makes LLMs **dramatically faster** lies in how GPUs execute autoregressive text generation.
+
+LLM inference splits into two completely different physical regimes:
+
+1. **Prefill (reading the prompt):** All $T$ prompt tokens are processed simultaneously in large matrix-matrix multiplications (`GEMM`). Every weight byte loaded from HBM is reused across $T$ tokens, so arithmetic intensity is high and the GPU is **compute-bound**.
+2. **Decode (generating one token at a time):** At batch size $B = 1$, generating a single next token requires a matrix-vector multiplication (`GEMV`). The GPU must stream the **entire weight matrix** from off-chip HBM into on-chip SRAM just to perform two floating-point operations per weight (one multiply, one add).
+
+That gives a brutally simple physical speed limit for single-stream decode:
+
+$$
+\text{Max Decode Speed (tokens/sec)} \approx \frac{\text{Memory Bandwidth (GB/s)}}{\text{Active Model Weight Size (GB)}}
+$$
+
+Compare the hardware ceiling across real devices for a 70B model:
+
+| Hardware | Memory Bandwidth | FP16 (140 GB) Ceiling | INT4 (~38 GB) Ceiling | Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| **NVIDIA H100 SXM** | 3,350 GB/s | ~23.9 tok/s *(needs 2×)* | **~88.2 tok/s** *(fits 1×)* | **3.7×** |
+| **NVIDIA A100 80GB** | 2,039 GB/s | ~14.6 tok/s *(needs 2×)* | **~53.7 tok/s** *(fits 1×)* | **3.7×** |
+| **NVIDIA RTX 4090 (24GB)** | 1,008 GB/s | Does not fit | Runs 32B INT4 @ ~55 tok/s | Unlocks local |
+| **Apple M3 Max (128GB)** | 400 GB/s | Does not fit comfortably | **~10.5 tok/s** | Unlocks laptop |
+
+Even if Tensor Core FLOPs were infinitely fast, an H100 still has to haul those bytes across memory pins. Cutting weight size by 4× directly cuts memory traffic per token by 4×—making quantization simultaneously a **memory compression** technique and a **latency accelerator**.
+
+## Anatomy of Floating-Point and Integer Numbers
+
+To understand what survives—and what breaks—when you compress a 32-bit weight into 4 bits, you need to see what every bit inside a computer number actually represents.
+
+Under the **IEEE 754** standard, any floating-point number is split into three distinct bit fields:
+
+1. **Sign bit ($s$, always 1 bit):** `0` for positive, `1` for negative.
+2. **Exponent ($e$, $E$ bits):** Controls **dynamic range**—how enormous or microscopic the number can be (the power of 2).
+3. **Mantissa / Significand ($m$, $M$ bits):** Controls **precision**—how many finely spaced fractional steps exist between consecutive powers of 2.
+
+For any normal floating-point number, its exact decimal value is decoded as:
+
+$$
+x = (-1)^s \times 2^{(e - \text{bias})} \times \left(1 + \sum_{i=1}^{M} m_i \, 2^{-i}\right), \qquad \text{bias} = 2^{E-1} - 1
+$$
+
+Notice the implicit leading `1.` in the mantissa term: because binary scientific notation always normalizes non-zero numbers to `1.xxxx × 2^k`, IEEE 754 gives you one free bit of precision without storing it! When all exponent bits are zero ($e = 0$), the format switches to **subnormal numbers** (dropping the leading `1.` to `0.xxxx`) so values can decay smoothly toward zero instead of snapping abruptly to `0.0`.
+
+![Bit-level layout of FP32, FP16, BF16, FP8 E4M3, INT8, and INT4 showing sign, exponent, mantissa, and payload bits alongside 70B model VRAM footprints](./assets/q01_bit_layout.png)
+
+### Worked Binary Decoding: Why `BF16` Beat `FP16`
+
+Look closely at the difference between `FP16` and `BF16` in the bit layout diagram above—both take exactly **16 bits (2 bytes)**, yet they behave completely differently inside deep neural networks:
+
+- **`FP32` (1 sign, 8 exponent, 23 mantissa):** `bias = 127`. Dynamic range reaches **`±3.4 × 10^38`**, with ~7 decimal digits of precision.
+- **`FP16` (1 sign, 5 exponent, 10 mantissa):** `bias = 15`. Shrinking the exponent from 8 bits down to 5 collapses the maximum representable number to:
+
+$$
+\text{Max}(\text{FP16}) = 2^{(30 - 15)} \times \left(2 - 2^{-10}\right) = \mathbf{65{,}504}
+$$
+
+During training or deep-layer inference, intermediate gradients or attention logits easily spike past `65,504`, instantly overflowing to `Inf` and poisoning the entire layer with `NaN`.
+- **`BF16` / Brain Float 16 (1 sign, 8 exponent, 7 mantissa):** Designed by Google Brain specifically for deep learning. It keeps **all 8 exponent bits** of `FP32` (`bias = 127`, full **`±3.4 × 10^38`** range!) and trims 3 bits from the mantissa (giving ~2–3 decimal digits of precision). Because neural networks are extraordinarily tolerant to slight mantissa rounding noise yet crash immediately on exponent overflow, `BF16` became the universal training and high-precision serving format on A100, H100, and TPU hardware.
+- **`FP8` (`E4M3` and `E5M2`):** Supported natively in NVIDIA Hopper (H100) and Ada Tensor Cores, cutting memory in half again:
+  - **`E4M3` (1 sign, 4 exponent, 3 mantissa):** Max value `±448`, higher precision—used for weights and forward activations.
+  - **`E5M2` (1 sign, 5 exponent, 2 mantissa):** Same exponent range as `FP16` (`±57,344`), lower precision—used for backward gradients during FP8 training.
+- **`INT8` & `INT4` (Fixed-Point Integers):** Drop exponents completely. Signed `INT8` holds **256** evenly spaced integer levels (`[-127, 127]`); signed `INT4` holds just **16** levels (`[-8, 7]`). Because fixed-point integers cannot shift their own decimal point, every quantized tensor (or block) stores an external floating-point **scale factor** $s$ to translate integers back into real-valued weights.
+
+### How Much Noise Does Dropping Bits Add? (The 6 dB Rule)
+
+In signal processing and information theory, rounding a continuous signal to $b$ uniform bits introduces quantization noise $\epsilon = \hat{x} - x$ bounded within half a step size:
+
+$$
+\epsilon \in \left[-\frac{s}{2},\, +\frac{s}{2}\right], \qquad \text{Var}(\epsilon) = \frac{s^2}{12}
+$$
+
+For a well-scaled signal spanning the full $b$-bit range, the **Signal-to-Quantization-Noise Ratio (SQNR)** follows a famous, remarkably clean linear law:
+
+$$
+\text{SQNR}_{\text{dB}} \approx 6.02 \, b + 1.76 \quad \text{dB}
+$$
+
+Every single bit you remove reduces precision by **~6 dB** (a 4× increase in noise variance). At `INT8` (`~50 dB`), quantization noise is nearly invisible. At `INT4` (`~26 dB`), noise becomes large enough that *how* you choose the scale $s$, handle outliers, and group weights determines whether the model stays razor-sharp or falls apart.
+
+## Linear Quantization From Scratch: Symmetric vs. Asymmetric Mapping
+
+Linear (affine) quantization maps a continuous floating-point interval $[\alpha, \beta]$ onto a discrete integer grid $[q_{\min}, q_{\max}]$. There are two foundational ways to construct that mapping—and understanding both makes every advanced quantization paper immediately transparent.
+
+![Side-by-side diagram of Symmetric Absmax quantization vs Asymmetric Zero-Point quantization mapping continuous FP32 intervals to discrete INT8 bins](./assets/q02_symmetric_vs_asymmetric.png)
+
+### Symmetric (Absmax) Quantization
+
+Symmetric quantization anchors real `0.0` directly to integer `0` and sets the clipping range symmetrically using the maximum absolute value $\alpha = \max(|X|)$. For signed `INT8` (`[-127, 127]`):
+
+$$
+s = \frac{\max(|X|)}{127}, \qquad
+q = \text{clamp}\!\left(\text{round}\!\left(\frac{x}{s}\right),\, -127,\, 127\right), \qquad
+\hat{x} = s \cdot q
+$$
+
+Let's walk through an exact **step-by-step numerical example** with five FP32 weights: `[-4.59, 10.80, 0.00, 2.34, -0.71]`.
+
+1. **Find the range anchor:** $\alpha = \max(|X|) = 10.80$.
+2. **Compute the scale factor:** $s = 10.80 / 127 = 0.08504$ (or inverse multiplier $127 / 10.80 = 11.759$).
+3. **Scale and round to `INT8`:**
+   - $-4.59 / 0.08504 = -53.97 \rightarrow \mathbf{-54}$
+   - $10.80 / 0.08504 = 127.00 \rightarrow \mathbf{127}$
+   - $0.00 / 0.08504 = 0.00 \rightarrow \mathbf{0}$
+   - $2.34 / 0.08504 = 27.52 \rightarrow \mathbf{28}$
+   - $-0.71 / 0.08504 = -8.35 \rightarrow \mathbf{-8}$
+4. **Dequantize back to float ($\hat{x} = q \cdot s$):** `[-4.592, 10.800, 0.000, 2.381, -0.680]`.
+
+![Step-by-step worked numerical example of Symmetric Absmax quantization and dequantization from FP32 to INT8 and back](./assets/q09_absmax_worked_example.png)
+
+The largest error across all five values is just `0.041` (`~0.38%`), zero maps with zero drift (`0.000`), and look what happens when you multiply two symmetrically quantized matrices $X \approx s_x Q_x$ and $W \approx s_w Q_w$:
+
+$$
+Y = X W \approx (s_x Q_x)(s_w Q_w) = (s_x s_w) \cdot \underbrace{(Q_x Q_w)}_{\text{Pure INT8 GEMM}}
+$$
+
+The entire inner loop runs as a **pure integer matrix multiplication** with only a single scalar float multiply $(s_x s_w)$ at the very end!
+
+### Asymmetric (Zero-Point) Quantization
+
+Symmetric quantization has one blind spot: **skewed distributions**. After an activation function like `ReLU` (`[0, +∞)`) or `GELU` (`[-0.17, +∞)`), almost all values are positive. If a tensor spans `[-1.40, +3.20]`, symmetric mapping stretches the negative range all the way to `-3.20`, wasting nearly a third of your 256 integer bins on values that never occur.
+
+Asymmetric quantization fixes this by mapping the exact minimum $\alpha = \min(X)$ to `0` and maximum $\beta = \max(X)$ to `255` (unsigned `UINT8`), storing an integer **zero-point** $z$ so real `0.0` still lands cleanly on an integer:
+
+$$
+s = \frac{\beta - \alpha}{255}, \qquad
+z = \text{round}\!\left(\frac{-\alpha}{s}\right), \qquad
+q = \text{clamp}\!\left(\text{round}\!\left(\frac{x}{s}\right) + z,\, 0,\, 255\right)
+$$
+
+$$
+\hat{x} = s \cdot (q - z)
+$$
+
+Walk through the skewed activation vector `[-1.40, 0.00, 0.85, 1.90, 3.20]`:
+
+1. **Span width:** $\beta - \alpha = 3.20 - (-1.40) = 4.60$.
+2. **Scale factor:** $s = 4.60 / 255 = 0.01804$.
+3. **Zero-point:** $z = \text{round}(1.40 / 0.01804) = \text{round}(77.61) = \mathbf{78}$.
+4. **Quantize to `UINT8`:** `[0, 78, 125, 183, 255]`—utilizing **100% of all 256 levels**.
+5. **Dequantize ($\hat{x} = s \cdot (q - z)$):** `[-1.407, 0.000, 0.848, 1.894, 3.193]`.
+
+![Step-by-step worked numerical example of Asymmetric Zero-Point quantization on skewed activations](./assets/q10_zeropoint_worked_example.png)
+
+Maximum error drops to **`0.007`**—nearly **6× tighter** than symmetric mapping on the exact same skewed values!
+
+### Why Hardware Engines Prefer Symmetric Weights + Asymmetric Activations
+
+Expand the product of two asymmetrically quantized matrices $X \approx s_x (Q_x - z_x)$ and $W \approx s_w (Q_w - z_w)$:
+
+$$
+X W \approx s_x s_w \Bigl(\underbrace{Q_x Q_w}_{\text{INT8 GEMM}} - \underbrace{z_w \sum Q_x}_{\text{runtime row sum!}} - \underbrace{z_x \sum Q_w}_{\text{pre-computed}} + \underbrace{K z_x z_w}_{\text{constant}}\Bigr)
+$$
+
+Look closely at the four terms:
+- $Q_w$ is fixed after training, so $z_x \sum Q_w$ and $K z_x z_w$ can be pre-computed offline.
+- The killer term is $z_w \sum Q_x$: because $Q_x$ changes on every incoming token, if weights have a non-zero $z_w$, the GPU must compute an extra runtime reduction over $Q_x$!
+- **The clean compromise:** Use **symmetric quantization for weights** ($z_w = 0$, which kills the expensive runtime cross-term completely—and pre-trained weights are naturally symmetric around zero anyway!) and **asymmetric quantization for skewed activations** ($z_x \ne 0$, whose overhead is pre-computed offline).
+
+### Runnable PyTorch Implementation From Scratch
+
+```python
+import torch
+
+def quantize_symmetric(x: torch.Tensor, bits: int = 8):
+    qmax = (1 << (bits - 1)) - 1  # 127 for INT8, 7 for INT4
+    scale = x.abs().max().clamp(min=1e-8) / qmax
+    q = torch.clamp(torch.round(x / scale), -qmax, qmax).to(torch.int8)
+    x_hat = q.float() * scale
+    return q, scale, x_hat
+
+def quantize_asymmetric(x: torch.Tensor, bits: int = 8):
+    qmax = (1 << bits) - 1        # 255 for UINT8, 15 for UINT4
+    x_min, x_max = x.min(), x.max()
+    scale = (x_max - x_min).clamp(min=1e-8) / qmax
+    zero_point = torch.clamp(torch.round(-x_min / scale), 0, qmax)
+    q = torch.clamp(torch.round(x / scale) + zero_point, 0, qmax).to(torch.uint8)
+    x_hat = (q.float() - zero_point) * scale
+    return q, scale, zero_point, x_hat
+
+torch.manual_seed(0)
+# 1. Symmetric Gaussian weights
+w = torch.randn(4096) * 0.5
+_, _, w_sym = quantize_symmetric(w, bits=8)
+_, _, _, w_asym = quantize_asymmetric(w, bits=8)
+
+# 2. Skewed GELU activations
+a = torch.nn.functional.gelu(torch.randn(4096) * 1.5)
+_, _, a_sym = quantize_symmetric(a, bits=8)
+_, _, _, a_asym = quantize_asymmetric(a, bits=8)
+
+print(f"Weights (Gaussian)  | Sym MSE: {((w-w_sym)**2).mean():.2e} | Asym MSE: {((w-w_asym)**2).mean():.2e}")
+print(f"Activations (GELU)  | Sym MSE: {((a-a_sym)**2).mean():.2e} | Asym MSE: {((a-a_asym)**2).mean():.2e}")
+```
+
+## The Outlier Problem, Calibration & Quantization Granularity
+
+If linear quantization were the entire story, compressing Llama-3-70B to 4 bits would take five lines of PyTorch. Try per-tensor INT4 quantization on a real 70B model and its perplexity explodes immediately.
+
+The culprit is **emergent outliers**. Once a Transformer crosses roughly **6.7B parameters**, a tiny subset of weight rows and activation feature dimensions (`~0.1%–0.3%` of values) systematically spike to **20× to 100× larger magnitudes** than normal values—acting as high-leverage attention sinks and residual-stream highways.
+
+Under naive **per-tensor** quantization (a single scale $s$ for an entire $4096 \times 4096$ matrix), three extreme outliers at `±20` stretch the quantization interval so wide that **99.7% of ordinary weights sitting near `N(0, 0.8)` get crushed into just 2 or 3 central integer buckets**. Almost all fine-grained knowledge vanishes.
+
+![Histogram showing how 0.3% extreme outliers collapse 99.7% of weights into 2-3 central bins under per-tensor INT4, and how group-wise g=128 granularity slashes MSE](./assets/q03_outliers_granularity.png)
+
+### Calibration: Choosing the Optimal Clipping Threshold
+
+One way to fight outliers is **clipping**—intentionally choosing a tighter threshold $\alpha < \max(|X|)$ so extreme outliers saturate at `±127` while the dense 99.7% body of the distribution gets far finer step resolution. That introduces a classic bias-variance trade-off:
+- **Too wide ($\alpha = \max|X|$):** Zero clipping error, huge rounding error across 99.7% of values.
+- **Too narrow ($\alpha \ll \max|X|$):** Tiny rounding error in the center, catastrophic clipping error on high-leverage outliers.
+
+Three calibration algorithms solve for the optimal clipping range $\alpha^*$ using a small representative calibration set (128–512 prompts):
+
+1. **Percentile Clipping:** Set $\alpha$ to the `99.9%` or `99.99%` absolute percentile of observed activations. Simple, fast, robust to single-sample spikes.
+2. **MSE Minimization:** Grid-search $\alpha$ to minimize squared reconstruction error $\min_\alpha \|X - \hat{X}(\alpha)\|_2^2$.
+3. **KL-Divergence (Entropy) Calibration:** Popularized by NVIDIA TensorRT. Treats the original FP32 activation histogram $P$ and quantized histogram $Q(\alpha)$ as probability distributions and picks the clipping threshold $\alpha^*$ that minimizes information loss:
+
+$$
+\alpha^* = \arg\min_{\alpha} D_{\text{KL}}\bigl(P \,\|\, Q(\alpha)\bigr) = \arg\min_{\alpha} \sum_{i} P(i) \log\!\left(\frac{P(i)}{Q_\alpha(i)}\right)
+$$
+
+### Quantization Granularity: Why `g = 128` Is Everywhere
+
+Even better than clipping away real outliers is **isolating them** by computing independent scale factors over smaller slices of each matrix:
+
+1. **Per-Tensor:** 1 scale per matrix. Zero metadata overhead, terrible 4-bit accuracy.
+2. **Per-Channel (Per-Row / Per-Token):** 1 scale per output row of $W$ (or per token row of $X$). Prevents one outlier channel from corrupting the other 4,095 channels at just `~0.015` extra bits/weight.
+3. **Group-Wise / Block-Wise (`g = 128` or `g = 64`):** Slices every weight row into contiguous groups of `g` weights, each carrying its own FP16 scale factor (and optional zero-point).
+
+The exact storage overhead for storing one 16-bit scale per group of $g$ weights is:
+
+$$
+\text{Extra Bits per Weight} = \frac{16}{g}
+$$
+
+- At **`g = 128`**: $16 / 128 = \mathbf{0.125\text{ bits/weight}}$ (~1.1 GB on a 70B model) — slashing INT4 MSE by **more than 15×** while aligning cleanly to GPU warp memory loads.
+- At **`g = 32`**: $16 / 32 = 0.50$ bits/weight — even tighter accuracy, used in aggressive 3-bit and 4-bit local formats.
+
+```python
+def quantize_groupwise_int4(w: torch.Tensor, group_size: int = 128):
+    """Symmetric group-wise INT4 quantization along the last dimension."""
+    orig_shape = w.shape
+    assert orig_shape[-1] % group_size == 0
+    w_grp = w.reshape(-1, group_size)
+    scales = w_grp.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 7.0
+    q = torch.clamp(torch.round(w_grp / scales), -7, 7).to(torch.int8)
+    w_hat = (q.float() * scales).reshape(orig_shape)
+    return q.reshape(orig_shape), scales.squeeze(-1), w_hat
+```
+
+<Callout variant="tip">
+**Why `g = 128` is the universal default across AWQ and GPTQ:** Dropping from per-tensor to `g = 128` captures almost all of the accuracy recovery of fine-grained quantization while adding just 3% extra memory (`4.0 → 4.125` bits/weight) and keeping GPU dequantization kernels fast.
+</Callout>
+
+## Post-Training Quantization (PTQ): From `LLM.int8()` to `AWQ`
+
+**Post-Training Quantization (PTQ)** compresses an already-trained checkpoint *after* pre-training or fine-tuning finishes—requiring zero backpropagation and typically running in minutes to a couple of hours on a single GPU.
+
+Before diving into specific algorithms, distinguish the two ways PTQ handles **activations** (which change on every incoming prompt):
+
+- **Dynamic PTQ:** Weights are quantized once offline; activations are quantized *on the fly* at runtime by scanning each incoming token's min/max right before the matmul. High accuracy on out-of-distribution inputs, slightly higher runtime overhead.
+- **Static PTQ:** Runs a small calibration dataset (128–512 representative sequences) offline to freeze activation scales permanently. Zero runtime scanning overhead, fastest execution, but vulnerable if production traffic drifts far from the calibration distribution.
+
+To keep full reasoning quality at 8-bit and 4-bit without retraining, four landmark PTQ algorithms define modern LLM inference.
+
+### `LLM.int8()`: Vector-Wise Mixed-Precision Decomposition
+
+Dettmers et al. (2022) proved that emergent activation outliers above ~6.7B parameters are **systematic**—they appear in the exact same small set of feature dimensions across nearly all Transformer layers.
+
+Instead of letting those 0.1% outlier columns ruin `INT8` precision for the remaining 99.9% of the matrix, **`LLM.int8()`** decomposes every linear layer $Y = X W$ dynamically at runtime into two parallel streams:
+
+1. **99.9% Normal Columns:** Quantized vector-wise (each row of $X$ and each column of $W$ gets its own scale factor) and multiplied in fast `INT8`.
+2. **0.1% Outlier Columns (`|x_ij| > 6.0`):** Sliced out and multiplied in exact `FP16` with zero clipping error.
+3. **Recombination:** Both partial matrix products are summed back together in `FP16`.
+
+![LLM.int8() mixed-precision decomposition splitting input activations into 99.9% INT8 normal columns and 0.1% FP16 outlier columns before recombining](./assets/q11_llmint8_flow.png)
+
+`LLM.int8()` was a historic milestone: it cut 175B-model memory in half with **zero perplexity degradation**. Its main limitation is runtime latency—extracting outlier columns dynamically adds kernel overhead that makes `LLM.int8()` slower than pure FP16 on small batches.
+
+### `SmoothQuant`, `GPTQ`, and `AWQ` Compared
+
+To get **both** near-lossless accuracy **and** maximum GPU speed, modern serving engines (`vLLM`, `TensorRT-LLM`, `SGLang`) standardize on three PTQ methods.
+
+![Architectural comparison of SmoothQuant (W8A8 outlier migration), GPTQ (Hessian column error compensation), and AWQ (activation-aware protection of salient 1% weights)](./assets/q04_ptq_methods.png)
+
+#### SmoothQuant (`W8A8` — Migrating Difficulty From Activations to Weights)
+
+When you want **both** weights and activations in `INT8` (`W8A8`) to unlock full integer Tensor Core throughput, activations have 100× spikes while weights are smooth and easy to quantize. **SmoothQuant** (Xiao et al., 2023) exploits a simple, exact algebraic identity—inserting $\text{diag}(\mathbf{s})^{-1} \cdot \text{diag}(\mathbf{s}) = I$ right between $X$ and $W$:
+
+$$
+Y = X W = \bigl(X \, \text{diag}(\mathbf{s})^{-1}\bigr) \bigl(\text{diag}(\mathbf{s}) \, W\bigr) = \hat{X} \hat{W}
+$$
+
+For each input channel $j$, the per-channel smoothing factor $s_j$ is controlled by a migration hyperparameter $\alpha \in [0, 1]$ (typically $\alpha = 0.5$):
+
+$$
+s_j = \frac{\max(|X_j|)^\alpha}{\max(|W_j|)^{1-\alpha}}
+$$
+
+- When $\alpha = 0$, nothing moves ($s_j$ only reflects weights).
+- When $\alpha = 1$, all difficulty shifts into weights.
+- At **$\alpha = 0.5$**, the outlier magnitude is split evenly: dividing spiky activation channel $X_j$ by $s_j$ flattens the spike, while multiplying smooth weight channel $W_j$ by $s_j$ absorbs the variance harmlessly. Best of all, $\text{diag}(\mathbf{s})^{-1}$ fuses directly into the preceding LayerNorm's weights offline—adding **zero runtime overhead**!
+
+#### GPTQ (Second-Order Hessian Error Compensation)
+
+**GPTQ** (Frantar et al., 2022) solves 4-bit weight-only quantization (`W4A16`) as a second-order layer-wise optimization problem. Given calibration inputs $X$, find 4-bit weights $\hat{W}$ that minimize squared output distortion:
+
+$$
+\arg\min_{\hat{W}} \| W X - \hat{W} X \|_2^2
+$$
+
+Expanding the output error via a second-order Taylor series around the original weights $W$ yields the quadratic Hessian form:
+
+$$
+\Delta \mathcal{L} \approx \frac{1}{2} (\hat{W} - W) \, H \, (\hat{W} - W)^\top, \qquad H = 2 X X^\top + \lambda I
+$$
+
+Instead of rounding every weight independently and letting errors pile up, GPTQ sweeps across weight columns from left to right (processing lazy blocks of `B = 128` columns for GPU efficiency, using Cholesky decomposition of $H^{-1}$ for numerical stability). Every time column $q$ is rounded from $w_q$ to $\text{quant}(w_q)$, GPTQ immediately applies an exact compensating update $\delta_F$ to all remaining unquantized columns $F$:
+
+$$
+\delta_F = -\frac{w_q - \text{quant}(w_q)}{[H^{-1}]_{qq}} \cdot H^{-1}_{q, F}
+$$
+
+Intuitively, the unquantized weights *absorb* the rounding error introduced by earlier columns so the layer's final dot product stays nearly identical to FP16. GPTQ can compress a 175B model to 4-bit (or even 3-bit) in ~4 GPU hours—its only caveat is mild sensitivity if your calibration prompts look nothing like your production domain.
+
+#### AWQ (Activation-Aware Weight Quantization — Protecting the Salient 1%)
+
+**AWQ** (Lin et al., 2023) starts from an extraordinarily clean empirical discovery: **not all weights in an LLM matter equally**. Keeping just **0.1% to 1% of salient weights** at high precision recovers nearly all of the perplexity lost by naive INT4 quantization.
+
+The key twist: you do **not** find salient weights by looking at large weight values—you find them by inspecting the **average magnitude of the input activations** flowing into each weight channel on a small calibration set. A small weight multiplied by a huge activation shifts the layer output far more than a large weight multiplied by a near-zero activation.
+
+Rather than keeping mixed `FP16`/`INT4` columns (which slow down GPU kernels), AWQ multiplies salient weight channels by a per-channel scale $s_j > 1$ *before* INT4 quantization (and folds $1/s_j$ into the preceding LayerNorm):
+
+$$
+s_j = \left(\bar{|X_j|}\right)^\alpha, \qquad \alpha^* = \arg\min_{\alpha \in [0, 1]} \bigl\| Q(W \cdot \text{diag}(\mathbf{s})) \, (\text{diag}(\mathbf{s})^{-1} X) - W X \bigr\|_2^2
+$$
+
+Because scaling a channel up by $s_j$ before rounding shrinks its relative quantization error proportionally, AWQ protects the critical 1% while packing **100% of weights into uniform 4-bit tensors**—enabling fused **Marlin** kernels in `vLLM` that run close to peak theoretical HBM bandwidth, with virtually zero overfitting to the calibration set.
+
+#### Mixed-Bit Sensitivity Allocation (`ExLlamaV2 / EXL2`)
+
+Even across layers of the *same* Transformer, sensitivity varies dramatically: the first two layers, last two layers, and attention value projections (`v_proj`) degrade faster than middle MLP layers. **EXL2** measures the exact quantization error of each linear layer across multiple bit-widths (`2, 3, 4, 5, 6, 8` bits) and assigns **fractional average bit-widths** (like `4.25 bpw` or `3.5 bpw`) to hit any exact VRAM budget (say, packing a 70B model into exactly 24 GB or 48 GB) with minimum total perplexity loss.
+
+## Non-Uniform & Extreme Formats: `QLoRA NF4`, `GGUF K-Quants` & `BitNet b1.58`
+
+Uniform integer quantization spaces its 16 buckets evenly across `[-8, +7]`. That would be optimal if neural network weights were uniformly distributed—but pre-trained LLM weights follow a sharp zero-centered **Gaussian bell curve** $\mathcal{N}(0, \sigma^2)$. Uniform bins waste half their precious 4-bit capacity out in the nearly empty tails while cramming dense central weights into too few buckets.
+
+![Comparison of NormalFloat4 (NF4) quantile-spaced bins against uniform INT4 bins, plus BitNet b1.58 ternary weight distribution eliminating multiplications](./assets/q05_nf4_and_bitnet.png)
+
+### QLoRA: NormalFloat4 (`NF4`), Double Quantization & Paged Optimizers
+
+In **QLoRA** (Dettmers et al., 2023), three clean ideas combined to let a single 48 GB GPU fine-tune a 65B–70B model without losing 16-bit fine-tuning accuracy:
+
+1. **NormalFloat4 (`NF4`):** Places its 16 discrete bins at the **exact equal-probability quantiles** of a standard normal distribution $\mathcal{N}(0, 1)$ (calculated via the inverse CDF $\Phi^{-1}$ so every bin covers an identical 1/16th slice of probability mass, with exact `0.0` preserved):
+
+$$
+q_i = \frac{1}{2}\left[\Phi^{-1}\!\left(\frac{i}{2^k + 1}\right) + \Phi^{-1}\!\left(\frac{i + 1}{2^k + 1}\right)\right]
+$$
+
+Look at the left panel of the diagram above: `NF4` concentrates high resolution right around zero where most weights live, and stretches smoothly into the tails—making it information-theoretically optimal for normally distributed weights.
+
+2. **Double Quantization (*Quantizing the Quantization Constants*):** Tight 64-weight blocks give great accuracy, but storing one `FP32` scale constant $c_2$ per 64 weights adds $32 / 64 = 0.50$ bits/parameter (~3.5 GB on a 70B model). Double Quantization groups 256 of those `FP32` scale constants together and quantizes *them* to `FP8` under a single `FP32` second-stage scale $c_1$:
+
+![QLoRA Double Quantization block diagram showing 64-weight NF4 blocks and FP8-quantized scale constants reducing overhead to 4.127 bits per parameter](./assets/q12_qlora_double_quant.png)
+
+The exact effective bit-width drops to:
+
+$$
+\text{Effective Bits/Param} = 4.00 + \frac{8}{64} + \frac{32}{64 \times 256} = 4.00 + 0.125 + 0.002 = \mathbf{4.127\text{ bits/param}}
+$$
+
+3. **Paged Optimizers + `BF16` LoRA Adapters:** Base weights stay frozen in 4.127-bit `NF4` and dequantize on the fly to `BF16` during forward/backward passes; only tiny low-rank **LoRA** adapters ($A \in \mathbb{R}^{d \times r}, B \in \mathbb{R}^{r \times d}$) receive gradients, while NVIDIA unified memory pages optimizer states to CPU RAM automatically if a long sequence triggers a temporary VRAM spike.
+
+### GGUF & `llama.cpp` K-Quants: Decoding Every Filename
+
+If you run local models on Apple Silicon, workstations, or CPU/GPU hybrid nodes via `llama.cpp` or Ollama, you encounter suffixes like `Q4_0`, `Q4_K_S`, `Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, and `IQ4_XS`. Here is what they actually mean under the hood:
+
+- **Legacy Quants (`Q4_0`, `Q8_0`):** Simple uniform symmetric blocks of 32 weights with one FP16 scale. Fast, slightly higher perplexity at 4-bit.
+- **K-Quants (`Q4_K_S`, `Q4_K_M`, `Q5_K_M`, `Q6_K`):** Introduce **256-weight super-blocks** (8 sub-blocks of 32 weights) with double-quantized 6-bit sub-block scales and minimums, **plus layer-sensitive mixed precision**:
+
+![Inside GGUF Q4_K_M super-block structure (256 weights split into 8 sub-blocks of 32) and layer-sensitive mixed precision](./assets/q13_gguf_kquant_layout.png)
+
+  - **`S` (Small):** Packs almost every tensor at the nominal bit width for smallest file size.
+  - **`M` (Medium — e.g., `Q4_K_M`):** Automatically promotes the most sensitive tensors—token embeddings, final output LM head, attention value projections (`v_proj`), and half of `ffn_down`—to **6-bit (`Q6_K`)** while keeping bulk weights at 4-bit (~4.8 bpw average). That single mixed-precision heuristic is why `Q4_K_M` consistently punches far above its weight class.
+- **Importance-Matrix Quants (`IQ4_XS`, `IQ3_XXS`):** Use a calibration **importance matrix (`imatrix`)**—analogous to AWQ's activation sensitivity—combined with non-linear codebook lookup tables to squeeze remarkable quality into ultra-tight 2-bit to 4-bit budgets.
+
+### Extreme 1.58-Bit Quantization: `BitNet b1.58`
+
+Can you compress weights all the way past 4 bits and 2 bits down to **1.58 bits**? **BitNet b1.58** (Ma et al., 2024) trains Transformers from scratch where every single linear weight is constrained to just **three ternary values**:
+
+$$
+W_{ij} \in \{-1,\, 0,\, +1\} \qquad \Longrightarrow \qquad \log_2(3) \approx \mathbf{1.58\text{ bits per weight}}
+$$
+
+The weight quantization function uses **absmean scaling**—dividing the matrix by its average absolute value $\gamma = \frac{1}{nm}\sum_{i,j}|W_{ij}|$ and rounding directly into `{-1, 0, +1}`:
+
+$$
+\tilde{W} = \text{RoundClip}\!\left(\frac{W}{\gamma + \epsilon},\, -1,\, 1\right), \qquad \text{RoundClip}(x, a, b) = \max\bigl(a,\, \min(b,\, \text{round}(x))\bigr)
+$$
+
+Meanwhile, activations are quantized per-token to `INT8` (`absmax`). Why does adding the `0` state (`1.58` bits vs. binary `1.0` bit `{-1, +1}`) change everything?
+
+1. **Feature filtering via structural sparsity:** Roughly 35–40% of weights settle at `0`, letting the network turn off irrelevant features cleanly instead of forcing every weight to push `+1` or `-1`.
+2. **Zero floating-point multiplications:** Multiplying an activation $x$ by `+1`, `-1`, or `0` reduces matrix multiplication from expensive floating-point Multiply-Accumulate (`MAC`) circuits to pure **integer addition and subtraction** (`+x`, `-x`, or `skip`)! On custom hardware or dedicated CPU lookup-table kernels (`bitnet.cpp`), arithmetic energy drops by **10× to 70×** while matching full FP16 Llama perplexity starting around 3B+ parameters.
+
+<Callout variant="note">
+**Why you cannot just PTQ an existing FP16 model to 1.58 bits:** Post-training rounding of an FP16 model straight into `{-1, 0, +1}` destroys its representations completely. BitNet b1.58 succeeds because the model is trained *from scratch* under Quantization-Aware Training so its loss landscape naturally forms around ternary values.
+</Callout>
+
+## Quantization-Aware Training (QAT) & The Straight-Through Estimator
+
+Post-Training Quantization pushes a finished model onto a discrete grid *after* optimization is over. At 8-bit and 4-bit, PTQ works brilliantly. Below 4 bits—or when every last 0.1% of reasoning accuracy matters—you want the model to **experience quantization noise during training** so its weights settle into wide, flat loss minima that barely move when rounded.
+
+That is **Quantization-Aware Training (QAT)**. During every training step:
+1. Maintain high-precision **`FP32` master weights** $W$ for small gradient accumulation.
+2. In the **forward pass**, pass $W$ through a **Fake Quantize** node (`quantize → dequantize`, yielding $\hat{W}$) so the loss directly measures the exact discrete rounding error.
+3. In the **backward pass**, solve the zero-gradient problem with the **Straight-Through Estimator (STE)**.
+
+Why is the backward pass tricky? Because `round()` is a flat staircase whose true mathematical derivative is **zero almost everywhere** (and undefined at half-integers). Exact backpropagation would multiply every gradient by `0` and freeze training permanently.
+
+![Quantization-Aware Training (QAT) forward fake-quantize pass and backward Straight-Through Estimator (STE) gradient bypass](./assets/q06_qat_ste.png)
+
+The **Straight-Through Estimator (STE)** bypasses the staircase during backprop by treating the fake-quantize operation as a clean identity pass-through inside the clipping bounds $[-\alpha, +\alpha]$:
+
+$$
+\frac{\partial \hat{W}}{\partial W} \approx \mathbb{1}\bigl[-\alpha \le W \le \alpha\bigr]
+$$
+
+Here is a complete, runnable PyTorch custom `autograd.Function` implementing Fake Quantization + STE in 20 lines:
+
+```python
+import torch
+import torch.nn as nn
+
+class FakeQuantizeSTE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, scale: torch.Tensor, qmax: int):
+        ctx.save_for_backward(x, scale)
+        ctx.qmax = qmax
+        q = torch.clamp(torch.round(x / scale), -qmax, qmax)
+        return q * scale  # Dequantized tensor with discrete rounding noise
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x, scale = ctx.saved_tensors
+        bound = ctx.qmax * scale
+        # STE: pass gradient straight through inside [-bound, +bound], zero outside
+        mask = (x.abs() <= bound).to(grad_output.dtype)
+        return grad_output * mask, None, None
+
+class QATLinear(nn.Module):
+    def __init__(self, in_features: int, out_features: int, bits: int = 4):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(out_features, in_features) * 0.02)
+        self.qmax = (1 << (bits - 1)) - 1  # 7 for INT4
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scale = self.weight.detach().abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / self.qmax
+        w_hat = FakeQuantizeSTE.apply(self.weight, scale, self.qmax)
+        return torch.nn.functional.linear(x, w_hat)
+```
+
+### Data-Free QAT for LLMs (`LLM-QAT`)
+
+Traditional QAT requires access to the massive original pre-training corpus (trillions of tokens), which most teams do not have. **LLM-QAT** (Liu et al., 2023) solves this with **data-free knowledge distillation**: sample ~100K synthetic completions directly from the full-precision FP16 teacher model itself, then train the quantized student via QAT to match the teacher's output logit distribution (KL-divergence distillation loss). That recovers massive accuracy on 4-bit weights + 4-bit KV-cache without ever touching proprietary pre-training data.
+
+## Quantizing the KV-Cache for Long-Context Serving
+
+Compressing a 70B model's static weights from 140 GB down to 38 GB solves the weight memory wall—until you deploy long-context agents or high-concurrency serving and the **KV-Cache** quietly swallows every remaining gigabyte of VRAM.
+
+Recall the exact KV-Cache memory equation for a Transformer with $L$ layers, $n_{\text{kv}}$ key-value heads, head dimension $d_{\text{head}}$, sequence length $T$, batch size $B$, and $b_{\text{kv}}$ bytes per cached element:
+
+$$
+\text{VRAM}_{\text{KV}} = 2 \times L \times n_{\text{kv}} \times d_{\text{head}} \times T \times B \times b_{\text{kv}}
+$$
+
+Plug in **Llama-3 70B** ($L = 80$, Grouped-Query Attention with $n_{\text{kv}} = 8$, $d_{\text{head}} = 128$):
+- Each cached token holds $2 \times 80 \times 8 \times 128 = 163{,}840$ numbers (`~320 KB/token` in `FP16`).
+- At batch size $B = 8$ and $T = 128\text{K}$ context, an `FP16` KV-Cache alone demands **~320 GB of VRAM**—four times the entire capacity of an 80 GB H100!
+
+![70B GQA KV-Cache memory explosion across 4K to 128K context windows comparing FP16, FP8, and INT4 KV-Cache quantization](./assets/q14_kv_cache_quant.png)
+
+### Key vs. Value Asymmetry (`KIVI`)
+
+A subtle geometric discovery powers modern low-bit KV-cache engines like **KIVI** (Liu et al., 2024):
+- **Key tensors ($K$)** exhibit persistent **channel-wise outliers** (specific feature dimensions spike across all tokens)—so Keys must be quantized **per-channel**.
+- **Value tensors ($V$)** have no strong channel outliers, behaving cleanly across tokens—so Values should be quantized **per-token**.
+
+In production today:
+- **`FP8` KV-Cache (`E4M3`):** Supported out of the box in `vLLM` (`--kv-cache-dtype fp8`) and `TensorRT-LLM`. Halves context memory immediately (`2×` concurrency) with virtually zero accuracy loss.
+- **`INT4` / `INT2` KV-Cache:** Extends context capacity 4×–8× for long-horizon agents, though it must always be validated on long-context needle-in-a-haystack and numerical recall tests before production rollout.
+
+## Measuring the Real Trade-Off: VRAM vs. Perplexity
+
+Putting all major formats onto a single curve for a 70B-parameter model makes the engineering Pareto frontier unmistakable:
+
+![70B LLM VRAM footprint vs WikiText-2 perplexity degradation across FP16, FP8, INT8, Q6_K, Q4_K_M, AWQ, Q3_K_M, and Q2_K](./assets/q07_vram_perplexity.png)
+
+Look at the knee of the curve:
+
+- **`FP16` → `FP8` / `INT8`:** Cuts memory cleanly in half (`140 GB → 72 GB`) with essentially zero measurable loss (`+0.01–0.02` perplexity).
+- **`FP8` → `Q4_K_M` / `AWQ` (4-bit):** Cuts memory by another **~2×** (`72 GB → 38–42 GB`), dropping a 70B model below the **single 48 GB GPU ceiling** for only `+0.09–0.13` perplexity. This is the global Pareto sweet spot of modern LLM serving.
+- **Below 3.5 bits (`Q3_K_M`, `Q2_K`):** Perplexity bends steeply upward. More importantly, **smaller models (7B–8B) degrade much faster than larger models (70B+)** at low bit-widths—a 70B model at 4-bit routinely beats a 32B model at FP16 on every reasoning benchmark while using less VRAM!
+
+<Callout variant="warning">
+**Why WikiText perplexity lies in production:** A 3-bit quantized model can show a tiny `+0.20` perplexity delta on Wikipedia prose while dropping **15–25%** on strict JSON schema adherence, SQL syntax, function-calling arguments, and multi-step financial math. Perplexity measures average fluency—never trust it alone for agentic or institutional workloads.
+</Callout>
+
+## How GPUs Actually Store & Compute 4-Bit Weights: Bit-Packing & Fused Kernels
+
+Up to this point, I have treated an `INT4` weight as an abstract 4-bit number. Yet standard CPUs and GPUs do not have a native 4-bit `int4` memory type—the smallest addressable unit in RAM or VRAM is a **1-byte (`uint8`)** slot. If you naively stored every 4-bit weight inside an `int8` tensor, you would waste half your memory bandwidth and completely lose the 2× speedup over `INT8`.
+
+To actually realize 4-bit compression in hardware, serving engines use **bit-packing** combined with **fused dequantization-matmul kernels**.
+
+### Bit-Packing Two `INT4` Weights Into One Byte
+
+Because each unsigned 4-bit integer fits in 4 bits (`0` to `15`, shifted from signed `[-8, 7]` by adding `+8`), two adjacent weights $q_0$ and $q_1$ pack cleanly into a single `uint8` byte (or eight 4-bit weights pack into one 32-bit `int32` register):
+
+$$
+\text{byte} = \bigl((q_1 + 8) \ll 4\bigr) \;\big|\; \bigl((q_0 + 8) \;\land\; \texttt{0x0F}\bigr)
+$$
+
+Unpacking reverses the bit shift and mask in two single-cycle bitwise ALU instructions:
+
+$$
+q_0 = (\text{byte} \;\land\; \texttt{0x0F}) - 8, \qquad
+q_1 = (\text{byte} \gg 4) - 8
+$$
+
+Here is the exact bit-packing and unpacking loop in PyTorch—confirming 100% lossless round-trip recovery at exactly **0.5 bytes per weight**:
+
+```python
+import torch
+
+def pack_int4_to_uint8(q_int4: torch.Tensor) -> torch.Tensor:
+    """Pack signed INT4 weights in [-8, 7] (even last dim) into uint8 bytes."""
+    assert q_int4.shape[-1] % 2 == 0, "Last dimension must be even"
+    shifted = (q_int4.to(torch.int16) + 8).clamp(0, 15).to(torch.uint8)
+    low  = shifted[..., 0::2]            # even indices -> lower 4 bits
+    high = shifted[..., 1::2] << 4       # odd indices  -> upper 4 bits
+    return high | low
+
+def unpack_uint8_to_int4(packed: torch.Tensor) -> torch.Tensor:
+    """Unpack uint8 bytes back into signed INT4 values in [-8, 7]."""
+    low  = (packed & 0x0F).to(torch.int8) - 8
+    high = ((packed >> 4) & 0x0F).to(torch.int8) - 8
+    out = torch.empty(*packed.shape[:-1], packed.shape[-1] * 2, dtype=torch.int8)
+    out[..., 0::2] = low
+    out[..., 1::2] = high
+    return out
+
+# Verify exact 2x memory reduction over int8 and 8x over fp32
+w_q = torch.randint(-8, 8, (1024, 4096), dtype=torch.int8)
+packed = pack_int4_to_uint8(w_q)
+restored = unpack_uint8_to_int4(packed)
+assert torch.equal(w_q, restored)
+print(f"INT8 bytes: {w_q.numel():,} | Packed INT4 bytes: {packed.numel():,}")
+```
+
+### Why Fused Kernels (`Marlin`) Matter More Than You Think
+
+Now watch what happens if you execute a 4-bit linear layer naively in PyTorch:
+1. Load packed `INT4` weights from HBM (`35 GB` across the model).
+2. Unpack and dequantize the full matrix to `FP16`, **writing `140 GB` back out to HBM**.
+3. Call standard `cuBLAS` `FP16` matmul, **reading that `140 GB` back in from HBM**.
+
+That naive two-step flow moves `35 + 140 + 140 = 315 GB` of memory—making 4-bit **slower** than plain `FP16`!
+
+High-performance serving kernels like **Marlin** (used inside `vLLM` and `TensorRT-LLM` for `AWQ` and `GPTQ`) solve this with **register-level kernel fusion**:
+- Each GPU thread block loads a tiny tile of packed `INT4` weights (`uint32` words) + its group `FP16` scales straight from HBM into **on-chip registers / shared SRAM**.
+- Inside registers, fast bitwise shifts + `FP16` multiply convert the tile to `FP16` on the fly—**never writing dequantized weights back to HBM**—and immediately feed the Tensor Core `MMA` (Matrix Multiply-Accumulate) pipeline!
+- Total HBM traffic drops to the bare physical minimum (`~38 GB` for 70B), hitting **~80–90% of theoretical HBM bandwidth** on single-stream and medium-batch decode.
+
+### When Does `W4A16` Stop Being Faster Than `FP8` or `FP16`?
+
+There is an important batch-size crossover that catches many engineering teams by surprise:
+
+- **Small-to-medium batches ($B = 1$ to $B \approx 32$):** Decode is strictly **memory-bandwidth-bound**. Reading 4-bit weights instead of 16-bit weights wins decisively (`2.5×–3.8×` faster).
+- **Large batches ($B \ge 64$ to $256$) or long prefill:** Every loaded weight is reused across dozens or hundreds of tokens, flipping the GPU from bandwidth-bound to **compute-bound**. At that point, `W4A16` still executes its math on `FP16` Tensor Cores *plus* pays bit-unpacking instruction overhead, whereas **`FP8` (`W8A8`)** on H100 uses native **2×-faster `FP8` Tensor Cores** with zero bit-unpacking overhead—overtaking `W4A16` in total tokens/second!
+
+## Rotation-Based Outlier Elimination: `QuaRot` & `SpinQuant`
+
+Earlier I showed how `SmoothQuant` migrates activation outliers into weights using a diagonal scaling matrix $\text{diag}(\mathbf{s})$, and how `LLM.int8()` isolates outlier columns into a separate `FP16` branch. A newer, mathematically gorgeous family of techniques—**`QuaRot`** (Ashkboos et al., 2024) and **`SpinQuant`** (Liu et al., 2024)—eliminates outliers altogether using **orthogonal rotations**.
+
+### The Orthogonal Invariance Trick
+
+Suppose $Q \in \mathbb{R}^{d \times d}$ is an **orthogonal matrix**, meaning its transpose equals its inverse:
+
+$$
+Q^\top Q = Q Q^\top = I
+$$
+
+Inserting $Q Q^\top = I$ between an activation vector $X$ and a weight matrix $W$ leaves the exact layer output mathematically untouched:
+
+$$
+Y = X W = (X Q)(Q^\top W) = \tilde{X} \tilde{W}
+$$
+
+Why does multiplying by an orthogonal matrix $Q$ cure outliers? Pick $Q$ to be a normalized **Walsh-Hadamard matrix** $H_d$ (every entry is $\pm \frac{1}{\sqrt{d}}$, computable in $O(d \log d)$ operations without even storing a dense matrix!).
+
+Suppose an activation vector $\mathbf{x} \in \mathbb{R}^{4096}$ has a catastrophic spike of `100.0` in channel 1 and `0.0` everywhere else:
+
+$$
+\mathbf{x} = [100,\, 0,\, 0,\, \dots,\, 0] \qquad \Longrightarrow \qquad \max(|\mathbf{x}|) = 100.0
+$$
+
+Multiply $\mathbf{x}$ by the normalized Hadamard matrix $H_{4096}$ ($\frac{1}{\sqrt{4096}} = \frac{1}{64}$). Every single entry of the rotated vector $\tilde{\mathbf{x}} = \mathbf{x} H_{4096}$ becomes:
+
+$$
+\tilde{\mathbf{x}} = \left[\pm \frac{100}{64},\, \pm \frac{100}{64},\, \dots,\, \pm \frac{100}{64}\right] = [\pm 1.56,\, \pm 1.56,\, \dots,\, \pm 1.56]
+$$
+
+A `100.0` outlier just vanished—spread evenly across all 4,096 channels down to `±1.56` with **zero change to the model's exact mathematical output**!
+
+### Why Rotations Unlock Full `W4A4` Quantization
+
+Because `RMSNorm` is invariant to orthogonal rotations ($\|\mathbf{x} Q\|_2 = \|\mathbf{x}\|_2$), you can fuse the Hadamard rotation $Q$ directly into the weight matrices across the entire residual stream offline:
+- **Weights** become smooth and Gaussian across every channel.
+- **Activations** lose their 100× outlier spikes.
+- **KV-Cache** keys and values become smooth as well.
+
+While `QuaRot` uses fixed randomized Hadamard matrices (zero training required), **`SpinQuant`** goes one step further and *optimizes* the orthogonal rotation matrices $Q$ via Cayley-transform gradient descent on a tiny calibration set—pushing full **4-bit weights + 4-bit activations + 4-bit KV-Cache (`W4A4KV4`)** within ~1–2 points of full FP16 zero-shot accuracy!
+
+## Complete VRAM & Cloud Cost Sizing Calculator
+
+In real institutional engineering, you rarely quantize a model for abstract curiosity—you quantize to fit a specific latency SLA, context length, and GPU budget. Here is the exact **end-to-end VRAM sizing formula** combining weights, KV-cache, activations, and runtime overhead:
+
+$$
+\text{VRAM}_{\text{total}} = \underbrace{P \cdot \frac{b_{\text{eff}}}{8}}_{\text{Weights + Scales}} \;+\; \underbrace{2 \cdot L \cdot n_{\text{kv}} \cdot d_{\text{head}} \cdot T \cdot B \cdot \frac{b_{\text{kv}}}{8}}_{\text{KV-Cache}} \;+\; \underbrace{\text{VRAM}_{\text{act + runtime}}}_{\approx 10\%\text{–}15\%}
+$$
+
+Let's walk through a concrete sizing comparison for serving a **70B GQA model** ($L = 80$, $n_{\text{kv}} = 8$, $d_{\text{head}} = 128$) at **$T = 32\text{K}$ context** and **$B = 8$ concurrent users** across three deployment precision tiers:
+
+| Deployment Config | Weights VRAM | KV-Cache VRAM (32K × B=8) | Runtime & Act. Buffer | Total VRAM Needed | Minimum GPU Hardware |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **FP16 Weights + FP16 KV** | 140.0 GB | 80.0 GB | ~22.0 GB | **242.0 GB** | **4× 80 GB H100** (or 4× A100) |
+| **FP8 Weights + FP8 KV** | 70.0 GB | 40.0 GB | ~14.0 GB | **124.0 GB** | **2× 80 GB H100** *(2× cheaper!)* |
+| **AWQ 4-Bit + FP8 KV** | 38.5 GB | 40.0 GB | ~10.0 GB | **88.5 GB** | **2× 48 GB L40S** *(~3.5× cheaper!)* |
+| **AWQ 4-Bit + INT4 KV** | 38.5 GB | 20.0 GB | ~9.0 GB | **67.5 GB** | **1× 80 GB H100 / A100** *(4× fewer GPUs!)* |
+
+Look at what that single table means for a real desk or engineering budget:
+- Dropping from `FP16` (`4× H100`) to `AWQ 4-Bit + INT4 KV` (`1× H100`) or `2× L40S` eliminates **75% of GPU count**, cuts inter-GPU tensor-parallel NVLink communication overhead completely (on single-GPU serving), and trims tens of thousands of dollars per month in dedicated inference spend—while preserving >99% of the 70B model's reasoning capability.
+
+### Practical Rule for Choosing Model Size vs. Precision
+
+One of the best-documented scaling results in Dettmers & Zettlemoyer (*The Case for 4-Bit Precision*, ICML 2023) answers a question every builder faces: *Given a fixed 24 GB or 48 GB GPU, should I run a smaller model in `FP16` or a larger model in `INT4`?*
+
+Across almost every reasoning, coding, and QA benchmark, **a larger model at 4-bit decisively beats a smaller model at 16-bit for the exact same VRAM footprint**:
+- On a **24 GB GPU (`RTX 4090` / `L4`)**: A **32B model at 4-bit (`~18 GB`)** crushes an **8B–14B model at FP16 (`16–28 GB`)**.
+- On a **48 GB GPU (`L40S` / `A6000`)**: A **70B model at 4-bit (`~38–42 GB`)** crushes a **24B model at FP16 (`48 GB`)**.
+
+Only drop below 4 bits (`Q3_K_M`, `Q2_K`) if hardware VRAM leaves you literally no other choice—and never ship a sub-4-bit checkpoint for structured tool-calling or financial math without running strict task-level evals first.
+
+## Production Quantization Playbook & Decision Matrix
+
+Before shipping any quantized checkpoint into a production pipeline, run this **6-point verification checklist**:
+
+1. **Match calibration domain to production traffic:** If you calibrate `GPTQ` or `AWQ` exclusively on C4 web text, financial filings, code, and dense JSON tool calls can suffer silent tail degradation. Always include representative domain prompts in your calibration set.
+2. **Test strict structured outputs (`JSON` / `SQL` / tool calls):** Measure schema-parse failure rate before and after quantization—structural formatting is always the first casualty of over-compression.
+3. **Test long-context needle-in-a-haystack recall:** Especially when combining 4-bit weights with `FP8` or `INT4` KV-cache quantization.
+4. **Benchmark real `p99` TTFT and ITL on your exact GPU:** Some quantization formats (like `LLM.int8()` or poorly fused INT4 kernels) save VRAM while actually running *slower* than `FP8` or `BF16` at high batch sizes because of dequantization overhead.
+5. **Prefer larger-model 4-bit over smaller-model FP16:** Given a fixed 24 GB or 48 GB GPU budget, a 4-bit `AWQ`/`Q4_K_M` 32B–70B model almost always outperforms an FP16 8B–14B model on reasoning and accuracy.
+6. **Keep sensitive layers protected:** Never quantize embeddings, LayerNorms, or the final LM head aggressively—standard `AWQ`, `GPTQ`, and `GGUF Q4_K_M` already preserve them at higher precision for good reason.
+
+![Production quantization selection matrix mapping H100 clusters, single 24-48GB GPUs, Apple Silicon/CPU, and 1-GPU fine-tuning to FP8, AWQ/GPTQ, GGUF Q4_K_M, and QLoRA NF4](./assets/q08_decision_matrix.png)
+
+- **H100 / Ada Serving Cluster (High-QPS Production APIs):** Use **`FP8` (`W8A8`) + `FP8` KV-Cache** in `vLLM` or `TensorRT-LLM`—native Tensor Core throughput, virtually lossless, zero calibration fragility.
+- **Single 24–48 GB GPU (`L40S`, `A6000`, `RTX 4090`):** Use **4-bit `AWQ`** (or `GPTQ` with `g = 128`) backed by fused **Marlin** kernels—maximum tokens/sec per dollar.
+- **Apple Silicon / Local Workstation / CPU (`llama.cpp` / Ollama):** Use **`GGUF Q4_K_M`** (or `Q5_K_M` / `Q6_K` if unified RAM permits)—smart mixed-precision protection for sensitive layers.
+- **Single-GPU Domain Fine-Tuning:** Use **`QLoRA` (`NF4` + Double Quantization)**—freeze the 70B backbone in 4.127 bits and train `BF16` LoRA adapters cleanly on a single 48 GB card.
+
+## Decoding Hugging Face & Serving Model Cards in 10 Seconds
+
+Once you start pulling quantized checkpoints from Hugging Face or configuring `vLLM`, `TensorRT-LLM`, or `llama.cpp`, you will see compact shorthand strings everywhere—`W4A16-g128`, `FP8-E4M3`, `Q4_K_M-imatrix`, `act-order`, `4.25bpw`. Here is a plain-English decoding table so none of those labels ever feel opaque again:
+
+| Shorthand | Exact Meaning | What It Implies in Production |
+| :--- | :--- | :--- |
+| **`W4A16`** | 4-bit **Weights**, 16-bit **Activations** (`AWQ`, `GPTQ`) | Weights dequantize to FP16 on the fly in registers; 3.5× VRAM savings, fastest at small/medium batch sizes |
+| **`W8A8`** | 8-bit **Weights** + 8-bit **Activations** (`FP8`, `SmoothQuant`) | Native 8-bit Tensor Core GEMM; 2× VRAM savings, fastest at high batch sizes & long prefill |
+| **`W4A4`** | 4-bit **Weights** + 4-bit **Activations** (`QuaRot`, `SpinQuant`) | Requires orthogonal rotations or QAT; targets Blackwell `FP4`/`INT4` Tensor Cores |
+| **`g128` / `g64`** | Group size of 128 or 64 contiguous weights per scale factor | `g128` adds `0.125` bits/weight; `g64` adds `0.25` bits/weight for slightly tighter accuracy |
+| **`act-order` (`desc_act`)** | GPTQ column ordering sorted by descending Hessian diagonal | Quantizes the most sensitive columns first for better accuracy, at a slight kernel-speed penalty |
+| **`sym` / `asym`** | Symmetric ($z = 0$) vs. Asymmetric ($z \ne 0$) integer mapping | Symmetric weights fuse fastest in Marlin/vLLM kernels; asymmetric helps skewed activations |
+| **`bpw`** | Effective average **bits per weight** including scales/mixed layers | E.g., `4.127 bpw` (QLoRA NF4), `4.8 bpw` (`Q4_K_M`), `4.25 bpw` (`EXL2`) |
+| **`imatrix`** | Calibration importance matrix (`llama.cpp`) | Tracks per-weight activation sensitivity so 2–4 bit GGUF quants protect critical channels |
+
+## Complete Self-Contained Benchmark: Comparing Five Quantizers in PyTorch
+
+If you want to feel the exact accuracy differences on your own machine—without downloading a 70B checkpoint—this self-contained script generates a realistic Transformer linear layer with **emergent 0.3% outliers**, runs five quantizers (`INT8`, `INT4 Per-Tensor`, `INT4 Group-Wise g=128`, `NF4 Group-Wise`, and `Hadamard-Rotated INT4`), and prints exact output Cosine Similarity and Relative L2 Error side by side:
+
+```python
+import torch
+import torch.nn.functional as F
+
+torch.manual_seed(42)
+
+# 1. Realistic linear layer: W [1024, 1024] + activations X with 0.3% emergent outliers
+d = 1024
+W = torch.randn(d, d) * 0.04
+X = torch.randn(64, d) * 0.5
+outlier_cols = torch.randperm(d)[:3]
+X[:, outlier_cols] *= 40.0                 # 40x emergent activation spikes!
+Y_ref = X @ W.T                            # Exact FP32 reference output
+
+def eval_quant(name: str, Y_q: torch.Tensor):
+    rel_l2 = (Y_ref - Y_q).norm() / Y_ref.norm()
+    cos = F.cosine_similarity(Y_ref.flatten(), Y_q.flatten(), dim=0)
+    print(f"{name:28s} | Rel L2 Error: {rel_l2:.5f} | Cosine Sim: {cos:.6f}")
+
+# Method 1: Per-Tensor INT8
+s8 = W.abs().max() / 127.0
+W_int8 = torch.clamp(torch.round(W / s8), -127, 127) * s8
+eval_quant("1. Per-Tensor INT8", X @ W_int8.T)
+
+# Method 2: Per-Tensor INT4 (naive baseline)
+s4 = W.abs().max() / 7.0
+W_int4_pt = torch.clamp(torch.round(W / s4), -7, 7) * s4
+eval_quant("2. Per-Tensor INT4 (naive)", X @ W_int4_pt.T)
+
+# Method 3: Group-Wise INT4 (g = 128)
+Wg = W.view(-1, 128)
+sg = Wg.abs().amax(dim=1, keepdim=True) / 7.0
+W_int4_g = (torch.clamp(torch.round(Wg / sg), -7, 7) * sg).view_as(W)
+eval_quant("3. Group-Wise INT4 (g=128)", X @ W_int4_g.T)
+
+# Method 4: NormalFloat4 (NF4, g = 64)
+nf4_grid = torch.tensor([
+    -1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
+     0.0796,  0.1609,  0.2461,  0.3379,  0.4407,  0.5626,  0.7230, 1.0
+])
+W64 = W.view(-1, 64)
+s64 = W64.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
+W_norm = W64 / s64
+idx = (W_norm.unsqueeze(-1) - nf4_grid).abs().argmin(dim=-1)
+W_nf4 = (nf4_grid[idx] * s64).view_as(W)
+eval_quant("4. Group-Wise NF4 (g=64)", X @ W_nf4.T)
+
+# Method 5: Activation-Aware Channel Scaling (AWQ-style) + Group-Wise INT4
+act_mag = X.abs().mean(dim=0).clamp(min=1e-6)
+s_awq = act_mag.pow(0.5)                   # Protect high-activation channels
+W_scaled = W * s_awq.unsqueeze(0)
+Ws = W_scaled.view(-1, 128)
+ss = Ws.abs().amax(dim=1, keepdim=True) / 7.0
+W_awq = ((torch.clamp(torch.round(Ws / ss), -7, 7) * ss).view_as(W)) / s_awq.unsqueeze(0)
+eval_quant("5. AWQ-Scaled INT4 (g=128)", X @ W_awq.T)
+```
+
+Run that 50-line script and you immediately see the entire thesis of this guide play out numerically:
+- Naive per-tensor `INT4` suffers massive relative output error because those three 40× activation spikes amplify every rounding mistake in their corresponding weight columns.
+- Group-wise `g = 128` and `NF4` immediately slash weight-level noise.
+- **AWQ-style activation scaling** protects the exact three salient columns connected to the 40× outliers, cutting output error dramatically while still packing every single weight into a uniform 4-bit integer!
+
+## Next Up: Enforcing Runtime Guardrails
+
+With models compressed to run fast, economically, and accurately on real hardware, the next operational challenge is **controlling what the model is allowed to say and do**. In **Part 6**, I move from numerical compression into deterministic runtime policy enforcement using **NVIDIA NeMo Guardrails and Colang**.
+
+## References
+
+- Grootendorst, M. (2024). *A Visual Guide to Quantization*. [newsletter.maartengrootendorst.com](https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-quantization).
+- Dettmers, T., Lewis, M., Belkada, Y., & Zettlemoyer, L. (2022). *LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale*. NeurIPS 2022.
+- Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., & Han, S. (2023). *SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models*. ICML 2023.
+- Frantar, E., Ashkboos, S., Hoefler, T., & Alistarh, D. (2022). *GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers*. ICLR 2023.
+- Lin, J., Tang, J., Tang, H., Yang, S., Dang, X., & Han, S. (2023). *AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration*. MLSys 2024.
+- Dettmers, T., Pagnoni, A., Holtzman, A., & Zettlemoyer, L. (2023). *QLoRA: Efficient Finetuning of Quantized LLMs*. NeurIPS 2023.
+- Liu, Z., Oguz, B., Zhao, C., Chang, E., Stock, P., Mehdad, Y., Shi, Y., Krishnamoorthi, R., & Chandra, V. (2023). *LLM-QAT: Data-Free Quantization Aware Training for Large Language Models*.
+- Liu, Z., Yuan, J., Jin, H., Zhong, S., Xu, Z., Braverman, V., Chen, B., & Hu, X. (2024). *KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache*. ICML 2024.
+- Dettmers, T., & Zettlemoyer, L. (2023). *The Case for 4-Bit Precision: k-Bit Inference Scaling Laws*. ICML 2023.
+- Ashkboos, S., Mohtashami, A., Croci, M. L., Li, B., Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., & Hensman, J. (2024). *QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs*. NeurIPS 2024.
+- Ma, S., Wang, H., Ma, L., Wang, L., Wang, W., Huang, S., Dong, L., Wang, R., Xue, J., & Wei, F. (2024). *The Era of 1-bit LLMs: All Large Language Models are in 1.58 Bits* (BitNet b1.58).

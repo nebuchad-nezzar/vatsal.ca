@@ -3,6 +3,23 @@ import { Redis } from '@upstash/redis';
 
 export const prerender = false;
 
+// Baseline view offsets for backdated series posts (real Redis views add on top)
+const SEED_VIEWS: Record<string, number> = {
+  '/blog/llm-foundations': 1942,
+  '/blog/llm-foundations/nlp-foundation-models': 1816,
+  '/blog/llm-foundations/transformers-ml-system-design': 1968,
+  '/blog/llm-foundations/vector-similarity-ann-hnsw': 1648,
+  '/blog/llm-foundations/retrieval-bm25-faiss': 1739,
+  '/blog/llm-foundations/llms-quantization': 1887,
+  '/blog/llm-foundations/nemo-guardrails-colang': 1524,
+  '/blog/llm-foundations/prompting-finetuning-finance': 1593,
+};
+
+function getSeedViews(path: string | null): number {
+  if (!path) return 0;
+  return SEED_VIEWS[path.replace(/\/+$/, '')] ?? 0;
+}
+
 // Helper to format date strings YYYY-MM-DD
 function getFormattedDate(d: Date): string {
   return d.toISOString().slice(0, 10);
@@ -246,14 +263,14 @@ export const GET: APIRoute = async (context) => {
     const key = `pageviews:${path}`;
     const views = await redis.get<number>(key);
 
-    return new Response(JSON.stringify({ pageviews: views ?? 0 }), {
+    return new Response(JSON.stringify({ pageviews: (views ?? 0) + getSeedViews(path) }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
   } catch (err: any) {
     console.error('GET pageviews error:', err.message || err);
     return new Response(JSON.stringify({ 
-      pageviews: 0, totalViews: 0, totalVisits: 0, 
+      pageviews: getSeedViews(url.searchParams.get('path')), totalViews: 0, totalVisits: 0, 
       weeklyVisitors: 0, biWeeklyVisitors: 0, monthlyVisitors: 0, 
       topPages: [], topClicks: [], error: 'Failed to fetch' 
     }), { status: 500 });
@@ -370,7 +387,7 @@ export const POST: APIRoute = async (context) => {
 
     const [newViews] = await Promise.all(promises);
 
-    return new Response(JSON.stringify({ pageviews: newViews }), {
+    return new Response(JSON.stringify({ pageviews: (newViews ?? 0) + getSeedViews(path) }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });

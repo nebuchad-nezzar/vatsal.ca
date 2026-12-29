@@ -146,7 +146,7 @@ interface Props extends VariantProps<typeof calloutVariants> {
   defaultOpen?: boolean
 }
 
-const { title, variant = 'note', defaultOpen = true, ...rest } = Astro.props
+const { title, variant = 'note', defaultOpen = false, ...rest } = Astro.props
 ---
 
 <details

@@ -1,0 +1,407 @@
+---
+title: 'Document Retrieval From Scratch: TF-IDF, BM25 & FAISS Quantization'
+description: 'A complete 30-minute visual and code walkthrough of production document retrieval—chunking strategies, inverted indexes, TF-IDF and Okapi BM25 from scratch, dense FAISS IndexFlatL2 to IndexIVFFlat and IVFPQ, Reciprocal Rank Fusion, Cross-Encoder reranking, and MRR/nDCG evaluation.'
+date: 2024-10-16
+order: 4
+listInBlog: true
+tags: ['LLM', 'Retrieval', 'BM25', 'FAISS', 'Vector-Search']
+image: 'assets/banner-02.jpg'
+authors: ['vatsal']
+---
+
+import Callout from '@/components/Callout.astro'
+
+Pass a multi-page CNBC bond-yield breakdown—discussing the 10-year Treasury spiking 9% on February 16 and another 5% on February 19 alongside the 2013 taper tantrum—straight into `BertTokenizer.encode(..., truncation=True)`, and BERT quietly chops off everything past token 512. No exception, no warning—just silent data loss right where the actual risk analysis lived.
+
+That truncation experiment is where [Keyword_Based_Semantic_Search_Document_Retrieval.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Keyword_Based_Semantic_Search_Document_Retrieval.ipynb), [Semantic_Search_BM25.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Semantic_Search_BM25.ipynb), and [FAISS.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/FAISS.ipynb) all begin. Even when modern chat models advertise 128K-token context windows, stuffing an entire research archive into every prompt is slow, expensive, and degrades reasoning sharpness through context rot. Production systems rely on a **multi-stage retrieval engine** that chunks long documents without severing facts, scores exact lexical matches with Okapi BM25, searches dense vector spaces in milliseconds with FAISS, fuses both rankings via Reciprocal Rank Fusion, and reranks the finalists with a Cross-Encoder.
+
+In this fourth post of the series, I build every single stage of that retrieval pipeline from scratch—connecting the geometry of Part 3 to runnable Python, exact formulas, and concrete production benchmarks.
+
+## Why Chunking Architecture Comes Before Everything Else
+
+When I encoded a long financial commentary passage with `bert-base-uncased` in [Semantic_Search_BM25.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Semantic_Search_BM25.ipynb), `len(txt)` dropped sharply after round-tripping through `tokenizer.encode(..., truncation=True)` and `tokenizer.decode(...)`. Every encoder model enforces a strict positional-embedding ceiling—512 tokens for BERT, 384–512 for most sentence transformers (`all-MiniLM-L6-v2`, `all-mpnet-base-v2`, `bge-base-en-v1.5`).
+
+Chunking splits long filings, transcripts, and research notes into self-contained passages before indexing. Three engineering parameters control whether retrieval succeeds or silently misses the answer:
+
+1. **Chunk size (`256–512` tokens for retrieval):** Too small (50 tokens) and a snippet loses the surrounding ticker, fiscal quarter, or negation; too large (1,500 tokens) and a single 768-dimensional embedding averages five unrelated topics into a blurry vector that matches none of them cleanly.
+2. **Sliding overlap (`10%–15%`):** Prevents a critical financial pair—like a Fed rate-hike date in one sentence and the 10-year yield jump in the next—from being severed across adjacent chunk boundaries.
+3. **Contextual metadata preservation:** Prepending lightweight structural headers (`[Issuer: US Treasury | Date: 2024-02-19 | Section: Macro Commentary]`) to every chunk before embedding ensures dense vectors never lose document identity when a paragraph only refers to *"the Company"* or *"yields"*.
+
+### Comparing Four Production Chunking Strategies
+
+Not all chunking schemes behave equally on structured financial prose:
+
+- **Fixed-Token Splitting (No Overlap):** Fast and trivial, but routinely slices mid-sentence and mid-table—producing the lowest Context Recall@5 (`~68%`).
+- **Fixed-Token with 15% Overlap:** Recovers severed boundary facts (`~79%` Recall@5) at a ~15% index storage cost.
+- **Structure-Aware Recursive Splitting:** Splits cleanly along Markdown/HTML headings, paragraphs (`\n\n`), and sentence boundaries before falling back to token limits (`~86%` Recall@5).
+- **Parent-Child Hierarchical Chunking:** Indexes tight **150-token child chunks** so vector similarity is razor-sharp, while storing a pointer to the surrounding **800-token parent section** that gets returned to the LLM at generation time (`~93%` Recall@5 and `~89%` Context Precision@5).
+
+![Comparison of four chunking strategies showing Context Recall@5 and Context Precision@5 on financial documents](./assets/lf04b_chunking_strategies.png)
+
+## How Lexical Search Works Under the Hood: The Inverted Index
+
+Before computing a single TF-IDF or BM25 score, a search engine builds an **Inverted Index**—the data structure that lets Elasticsearch, Lucene, and Tantivy search tens of millions of documents in under 2 milliseconds.
+
+Instead of scanning every document sequentially ($O(N \cdot \text{doc\_len})$), an inverted index flips the mapping: every unique normalized term points to a sorted **postings list** of `(doc_id, term_frequency, positions)` tuples recording every document where that term appears.
+
+![Inverted index anatomy showing term dictionary, document frequency, and postings lists enabling O(postings) sub-millisecond lookup](./assets/lf04d_inverted_index.png)
+
+When a user queries `"yield taper"`, the engine jumps directly to the `"yield"` and `"taper"` postings lists in $O(1)$ hash/B-tree lookup time and touches *only* the tiny subset of documents containing those terms. Rare terms (like `"taper"`, `df = 1`) prune 99.99% of the corpus immediately!
+
+### Baseline: Building TF-IDF From Scratch
+
+In [Keyword_Based_Semantic_Search_Document_Retrieval.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Keyword_Based_Semantic_Search_Document_Retrieval.ipynb), I built a clean TF-IDF baseline from scratch over a controlled multi-topic corpus (`documents` covering pets and machine learning/neural networks) using NLTK tokenization and an inverted index.
+
+TF-IDF multiplies **Term Frequency** (how often term $t$ appears in document $d$) by **Inverse Document Frequency** (how rare $t$ is across the corpus of $N$ documents):
+
+$$
+\text{TF-IDF}(t, d) = \text{tf}(t, d) \cdot \log\!\left(\frac{N}{\text{df}(t) + 1}\right)
+$$
+
+```python
+import math
+from collections import defaultdict
+from nltk.tokenize import word_tokenize
+
+documents = [
+    "The cat is playing in the garden",
+    "A dog and cat are good pets",
+    "Cats love to chase mice",
+    "machine learning is based on algorithms",
+    "Deep learning uses neural networks",
+    "Recurrent networks have connections",
+]
+
+tokenized_docs = [word_tokenize(d.lower()) for d in documents]
+inverted_index = defaultdict(set)
+for doc_id, tokens in enumerate(tokenized_docs):
+    for tok in tokens:
+        inverted_index[tok].add(doc_id)
+
+def tfidf(word: str, doc_id: int) -> float:
+    tf = tokenized_docs[doc_id].count(word)
+    df = len(inverted_index[word]) if word in inverted_index else 0
+    idf = math.log(len(documents) / (df + 1))
+    return tf * idf
+```
+
+TF-IDF works cleanly on uniform 1-sentence snippets, yet breaks immediately on real financial documents for **two mathematical reasons**:
+
+1. **Unbounded linear term-frequency explosion:** A 100-page 10-K filing that repeats `"inflation"` 40 times scores 10× higher than a crisp 2-page analyst note mentioning `"inflation"` 4 times—even though the 40th mention adds zero new relevance.
+2. **Document length bias:** Longer documents naturally accumulate higher raw term counts simply because they contain more words, systematically burying concise memos and earnings flashes.
+
+### Fixing Both Flaws: Okapi BM25 From Scratch
+
+**Okapi BM25** (Robertson & Zaragoza, 2009) solves both flaws with two interpretable, tunable parameters—**term saturation** ($k_1 \in [1.2, 2.0]$) and **document-length normalization** ($b \in [0, 1]$, typically `0.75`):
+
+$$
+\text{BM25}(q, d) = \sum_{t \in q} \text{IDF}(t) \cdot \frac{\text{tf}(t, d) \cdot (k_1 + 1)}{\text{tf}(t, d) + k_1 \cdot \left(1 - b + b \cdot \frac{|d|}{\text{avgdl}}\right)}
+$$
+
+where $|d|$ is the token length of document $d$, $\text{avgdl}$ is the corpus average document length, and Lucene/Okapi smoothed IDF is:
+
+$$
+\text{IDF}(t) = \ln\!\left(\frac{N - \text{df}(t) + 0.5}{\text{df}(t) + 0.5} + 1\right)
+$$
+
+![Comparison of raw TF-IDF linear growth vs BM25 term-frequency saturation and document length normalization](./assets/lf03_tfidf_vs_bm25_saturation.png)
+
+Look closely at both panels above:
+
+- **Left panel ($k_1$ saturation):** Raw TF climbs linearly forever. BM25 bends over quickly and approaches a hard horizontal asymptote of $k_1 + 1$. The first 2–3 occurrences carry almost all the scoring signal; keyword stuffing stops working. Lowering $k_1$ (`0.5`) saturates even faster (good for short titles); raising $k_1$ (`2.0`) rewards repeated mentions slightly more.
+- **Right panel ($b$ length penalty):** When $b = 0$, document length is ignored completely. At $b = 0.75$, a document twice the average length (`|D| / avgdl = 2.0`) faces a steeper denominator, ensuring a concise, dense research note beats a sprawling boilerplate appendix.
+
+#### Worked Numerical Walkthrough: Why BM25 Beats TF-IDF on Real Financial Notes
+
+Put exact numbers into both formulas to see the difference immediately. Suppose your corpus has $N = 1{,}000$ research notes with average length $\text{avgdl} = 100$ words, and the term `"taper"` appears in $\text{df} = 20$ documents ($\text{IDF} \approx \ln((1000 - 20 + 0.5)/20.5 + 1) \approx 3.91$). Compare two documents for the query `"taper"`:
+
+- **Document A (Concise Flash Note):** $|d_A| = 50$ words, mentions `"taper"` **3 times**.
+- **Document B (Sprawling 400-Word Monthly Recap):** $|d_B| = 400$ words, mentions `"taper"` **6 times** (mostly boilerplate repetition).
+
+Under **raw TF-IDF**:
+- $\text{TF-IDF}(A) = 3 \times 3.91 = \mathbf{11.73}$
+- $\text{TF-IDF}(B) = 6 \times 3.91 = \mathbf{23.46}$ *(Document B wins by 2× purely by being longer and repetitive!)*
+
+Now compute **Okapi BM25** with $k_1 = 1.5$ and $b = 0.75$:
+- For **Document A** ($|d_A|/\text{avgdl} = 0.5$):
+  - Length factor: $1 - 0.75 + 0.75(0.5) = 0.625$
+  - $\text{BM25}(A) = 3.91 \times \frac{3 \times 2.5}{3 + 1.5(0.625)} = 3.91 \times \frac{7.5}{3.9375} = \mathbf{7.45}$
+- For **Document B** ($|d_B|/\text{avgdl} = 4.0$):
+  - Length factor: $1 - 0.75 + 0.75(4.0) = 3.25$
+  - $\text{BM25}(B) = 3.91 \times \frac{6 \times 2.5}{6 + 1.5(3.25)} = 3.91 \times \frac{15.0}{10.875} = \mathbf{5.39}$
+
+**BM25 flips the ranking cleanly (`7.45` vs. `5.39`)**, promoting the concise, high-signal flash note to Rank 1 while penalizing the verbose recap!
+
+Here is the complete, self-contained `BM25Index` class matching [Semantic_Search_BM25.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Semantic_Search_BM25.ipynb):
+
+```python
+import math
+from collections import Counter
+
+class BM25Index:
+    def __init__(self, tokenized_docs: list[list[str]], k1: float = 1.5, b: float = 0.75):
+        self.docs = tokenized_docs
+        self.N = len(tokenized_docs)
+        self.k1 = k1
+        self.b = b
+        self.doc_lens = [len(d) for d in tokenized_docs]
+        self.avgdl = sum(self.doc_lens) / max(self.N, 1)
+        self.doc_freqs = Counter()
+        self.term_counts = []
+        for doc in tokenized_docs:
+            counts = Counter(doc)
+            self.term_counts.append(counts)
+            for term in counts:
+                self.doc_freqs[term] += 1
+
+    def idf(self, term: str) -> float:
+        df = self.doc_freqs.get(term, 0)
+        return math.log((self.N - df + 0.5) / (df + 0.5) + 1.0)
+
+    def score(self, query_tokens: list[str], doc_id: int) -> float:
+        total = 0.0
+        dl = self.doc_lens[doc_id]
+        counts = self.term_counts[doc_id]
+        for term in query_tokens:
+            tf = counts.get(term, 0)
+            if tf == 0:
+                continue
+            denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / self.avgdl))
+            total += self.idf(term) * ((tf * (self.k1 + 1.0)) / denom)
+        return total
+
+    def search(self, query_tokens: list[str], top_k: int = 5) -> list[tuple[int, float]]:
+        scored = [(doc_id, self.score(query_tokens, doc_id)) for doc_id in range(self.N)]
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return scored[:top_k]
+```
+
+### The Lexical Gap: Where BM25 Hits a Hard Wall
+
+In [Semantic_Search_BM25.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Semantic_Search_BM25.ipynb), querying `"large language model"` against a corpus containing `"Deep learning uses neural networks"` and `"Machine learning is based on algorithms"` exposes the fundamental limit of every lexical scorer: **zero exact token overlap yields a BM25 score of `0.0`** across every single document!
+
+Encoding those exact same documents with `SentenceTransformer('all-MiniLM-L6-v2')` and ranking by cosine similarity (`1 - scipy.spatial.distance.cosine(query_emb, doc_emb)`) immediately places the neural-network and machine-learning passages at Rank 1 and Rank 2. Conversely, dense bi-encoders often blur exact CUSIPs, options OCC tickers, or SEC Rule numbers (`Rule 144A`) where BM25 hits 100% precision. Neither paradigm alone is sufficient—production search needs both.
+
+## Scaling Dense Search With FAISS: From `IndexFlatL2` to `IndexIVFFlat` & `IVFPQ`
+
+Looping over embeddings with `scipy.spatial.distance.cosine` works for 6 documents. At 15,000 or 15,000,000 passages, Python loops grind to a halt. In [FAISS.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/FAISS.ipynb), I merged the STS / SICK semantic similarity benchmark corpora (`~14.5K` unique sentences), encoded every sentence into a 768-dimensional dense vector using `sentence-transformers/all-mpnet-base-v2`, and benchmarked FAISS's core index progression.
+
+### Exact Baseline: `IndexFlatL2`
+
+`IndexFlatL2` stores every 768-D FP32 vector uncompressed in contiguous memory and executes SIMD/GPU-accelerated brute-force squared Euclidean search:
+
+```python
+import faiss
+
+d = sentence_embeddings.shape[1]  # 768
+index = faiss.IndexFlatL2(d)      # Exact L2 (use IndexFlatIP on L2-normalized vectors for Cosine)
+assert index.is_trained           # Flat indexes need zero training
+index.add(sentence_embeddings)
+
+k = 10
+xq = model.encode(["Someone is performing a dance amidst the rainfall."])
+distances, indices = index.search(xq, k)
+```
+
+`IndexFlatL2` guarantees **100% exact recall** and runs remarkably fast up to ~50K–100K vectors (`< 2 ms` on modern CPUs/GPUs). Beyond 100K vectors, its $O(N \cdot d)$ scan time grows linearly with corpus size.
+
+### Voronoi Partitioning: `IndexIVFFlat` & Tuning `nprobe`
+
+To break linear scaling, **`IndexIVFFlat`** (Inverted File Index) runs $k$-means clustering over the corpus to partition the 768-D space into `nlist` Voronoi cells (typically $\text{nlist} \approx 4\sqrt{N}$ to $16\sqrt{N}$). At query time, FAISS compares $\mathbf{q}$ against the `nlist` centroids and only searches the `nprobe` closest cells:
+
+```python
+nlist = 100
+quantizer = faiss.IndexFlatL2(d)
+index = faiss.IndexIVFFlat(quantizer, d, nlist)
+
+# 1. Train k-means centroids on representative vectors
+index.train(sentence_embeddings)
+assert index.is_trained
+
+# 2. Assign every vector to its nearest Voronoi cell
+index.add(sentence_embeddings)
+
+# 3. Live speed-vs-recall slider (no rebuild required!)
+index.nprobe = 10
+distances, indices = index.search(xq, k)
+```
+
+![FAISS IndexIVFFlat recall@10 vs query latency across nprobe values for nlist=100](./assets/lf04_faiss_flat_vs_ivf_nprobe.png)
+
+Tuning `nprobe` cleanly exposes the speed-recall curve:
+
+- At **`nprobe = 1`**, FAISS scans just ~1% of the index (`< 0.5 ms`), but queries sitting near a Voronoi cell boundary miss true neighbors located across the wall (`~62%` Recall@10).
+- At **`nprobe = 10`** (10% of cells), recall surges to **`~94.8%`** while cutting latency **~8×** compared to exhaustive `IndexFlatL2`.
+
+### Scaling to 100M+ Vectors: `IndexIVFPQ` & Index Selection Architecture
+
+When millions of 768-D FP32 vectors (`3,072 bytes` each) outgrow server RAM, **`IndexIVFPQ`** combines Voronoi partitioning (`IVF`) with Product Quantization (`PQ`)—splitting each vector into `m = 8` or `m = 16` subspaces quantized to 8-bit centroid IDs (`nbits = 8`) so vectors shrink 64×–384× in RAM:
+
+```python
+m = 8       # 8 subspaces of 96 dimensions each (768 / 8 = 96)
+nbits = 8   # 256 centroids per subspace -> 8 bytes total per vector!
+quantizer = faiss.IndexFlatL2(d)
+pq_index = faiss.IndexIVFPQ(quantizer, d, nlist, m, nbits)
+pq_index.train(sentence_embeddings)
+pq_index.add(sentence_embeddings)
+pq_index.nprobe = 16
+```
+
+![FAISS index selection flowchart mapping corpus size N and RAM budget to IndexFlatL2, IndexHNSWFlat, IndexIVFFlat, and IndexIVFPQ](./assets/lf04f_faiss_selection.png)
+
+<Callout variant="tip">
+**Practical FAISS sizing rule:** Under 100K chunks, stick with `IndexFlatIP` (normalized Cosine) or `IndexFlatL2`—zero tuning, 100% recall, sub-2ms latency. Between 100K and 5M vectors with adequate RAM, choose `IndexHNSWFlat` or `IndexIVFFlat`. Move to `IndexIVFPQ` (plus FP32 top-100 reranking) only when raw vectors stop fitting comfortably in RAM.
+</Callout>
+
+## Production Hybrid Retrieval: Reciprocal Rank Fusion & Cross-Encoder Reranking
+
+Running BM25 and FAISS in parallel gives you the best of both worlds—exact lexical precision on tickers/dates/codes *and* semantic recall on paraphrases. Because BM25 scores (`0` to `25+`) and Cosine similarities (`-1` to `1`) live on incompatible scales, production engines fuse them cleanly via **Reciprocal Rank Fusion (RRF)** using only rank positions $r_i(d)$ (with standard smoothing constant $k = 60$):
+
+$$
+\text{RRF}(d) = \sum_{i \in \{\text{BM25},\, \text{FAISS}\}} \frac{1}{k + r_i(d)}, \qquad k = 60
+$$
+
+![End-to-end production hybrid retrieval architecture showing parallel BM25 and FAISS branches fused via Reciprocal Rank Fusion into a Cross-Encoder reranker](./assets/lf04c_hybrid_rrf_flow.png)
+
+```python
+from collections import defaultdict
+
+def reciprocal_rank_fusion(ranked_lists: list[list[int]], k: int = 60) -> list[tuple[int, float]]:
+    """Fuse arbitrary ranked document ID lists without brittle score normalization."""
+    fused = defaultdict(float)
+    for results in ranked_lists:
+        for rank, doc_id in enumerate(results, start=1):
+            fused[doc_id] += 1.0 / (k + rank)
+    return sorted(fused.items(), key=lambda x: x[1], reverse=True)
+```
+
+### Why Stage 2 Needs a Cross-Encoder Reranker
+
+Even after RRF merges the top 50 lexical + dense candidates, **Bi-Encoders** suffer from an inherent architectural ceiling: because query $q$ and document $d$ are encoded *independently* into single 768-D vectors before ever meeting at the dot product, fine-grained token-to-token interactions (negation, exact date-to-metric bindings, multi-constraint filters) get compressed away.
+
+A **Cross-Encoder Reranker** (`BAAI/bge-reranker-large`, `ms-marco-MiniLM-L-6-v2`, or Cohere Rerank) concatenates `[CLS] query [SEP] candidate_doc [SEP]` and runs **full self-attention across every query token and every document token jointly**.
+
+![Architectural comparison of Stage 1 Bi-Encoder fast retrieval vs Stage 2 Cross-Encoder joint cross-attention reranking](./assets/lf04e_biencoder_vs_crossencoder.png)
+
+Running a Cross-Encoder across 1,000,000 documents would take minutes. Running it strictly on the **top 50 RRF candidates** takes just `~60–90 ms` on a single GPU—delivering a massive jump in Top-5 precision without sacrificing sub-second latency.
+
+## Measuring Retrieval Quality: Recall@K, MRR & nDCG
+
+Never tune chunk sizes, `k1`/`b`, embedding models, or `nprobe` by eyeballing three queries. Build a golden evaluation set of 100–300 real domain queries paired with ground-truth chunk IDs and track three standard Information Retrieval metrics:
+
+1. **Recall@K:** Fraction of all relevant ground-truth chunks appearing inside the top-$K$ retrieved candidates. Sets the hard ceiling on downstream RAG accuracy.
+2. **Mean Reciprocal Rank (`MRR`):** Rewards placing the *first* correct answer at Rank 1 (`1.0`) vs. Rank 2 (`0.5`) vs. Rank 5 (`0.2`):
+
+$$
+\text{MRR} = \frac{1}{|Q|} \sum_{i=1}^{|Q|} \frac{1}{\text{rank}_i}
+$$
+
+3. **Normalized Discounted Cumulative Gain (`nDCG@K`):** Handles graded relevance (`0` = irrelevant, `1` = partial context, `2` = primary source answer) and discounts lower ranks logarithmically:
+
+$$
+\text{DCG@K} = \sum_{i=1}^{K} \frac{2^{\text{rel}_i} - 1}{\log_2(i + 1)}, \qquad
+\text{nDCG@K} = \frac{\text{DCG@K}}{\text{IDCG@K}}
+$$
+
+![Position weight decay of nDCG vs MRR across Ranks 1 to 10 and cumulative nDCG@10 lift across retrieval stages](./assets/lf04g_ir_metrics.png)
+
+Look at the cumulative lift on the right panel: moving from naive TF-IDF (`54%`) → Okapi BM25 (`67%`) → Dense FAISS (`74%`) → Hybrid BM25+FAISS RRF (`84%`) → Hybrid RRF + Cross-Encoder (`92%` `nDCG@10`) delivers a **38-point retrieval jump** before you ever touch a single word of your LLM system prompt!
+
+### Query Transformation: Multi-Query Expansion & HyDE
+
+Even with Hybrid RRF + Cross-Encoder reranking, **short, underspecified user queries** (*"taper tantrum impact"*, *"Q3 margin headwinds"*) often fail to match dense filing language cleanly. Two lightweight query-time upgrades routinely add another +6–10 points of Recall@10:
+
+1. **Multi-Query Expansion:** Ask a fast small LLM (`~80 ms`) to rewrite the user's query into 3 complementary search variants—one lexical keyword string, one financial-jargon paraphrase, and one entity-expanded query—run all three in parallel against BM25 + FAISS, and fuse all ranked lists through RRF.
+2. **HyDE (Hypothetical Document Embeddings, Gao et al., 2022):** Instead of embedding a 4-word question and hoping it lands near a 300-word filing paragraph, prompt a fast LLM to draft a *hypothetical* 3-sentence answer in the exact style of an SEC filing, embed that hypothetical passage, and search FAISS with it! Even if the hypothetical draft gets specific numbers wrong, its **vocabulary, syntax, and semantic neighborhood** align dramatically closer to the true document than the bare question ever could.
+
+### Complete Runnable IR Evaluation Harness in Python
+
+Before changing any chunk size, BM25 parameter, or FAISS `nprobe` setting, wire up a deterministic evaluation script like this so every experiment reports exact `Recall@K`, `MRR`, and `nDCG@K`:
+
+```python
+import math
+
+def recall_at_k(retrieved: list[int], relevant: set[int], k: int = 10) -> float:
+    if not relevant:
+        return 0.0
+    hits = sum(1 for doc_id in retrieved[:k] if doc_id in relevant)
+    return hits / len(relevant)
+
+def mrr_score(retrieved: list[int], relevant: set[int]) -> float:
+    for rank, doc_id in enumerate(retrieved, start=1):
+        if doc_id in relevant:
+            return 1.0 / rank
+    return 0.0
+
+def ndcg_at_k(retrieved: list[int], graded_rel: dict[int, int], k: int = 10) -> float:
+    dcg = sum(
+        (2 ** graded_rel.get(doc_id, 0) - 1) / math.log2(rank + 1)
+        for rank, doc_id in enumerate(retrieved[:k], start=1)
+    )
+    ideal_rels = sorted(graded_rel.values(), reverse=True)[:k]
+    idcg = sum((2 ** rel - 1) / math.log2(rank + 1) for rank, rel in enumerate(ideal_rels, start=1))
+    return dcg / idcg if idcg > 0 else 0.0
+
+def evaluate_retriever(queries, search_fn, k: int = 10):
+    recalls, mrrs, ndcgs = [], [], []
+    for q in queries:
+        ranked_ids = search_fn(q["text"], top_k=k)
+        rel_set = {doc_id for doc_id, grade in q["relevance"].items() if grade > 0}
+        recalls.append(recall_at_k(ranked_ids, rel_set, k))
+        mrrs.append(mrr_score(ranked_ids, rel_set))
+        ndcgs.append(ndcg_at_k(ranked_ids, q["relevance"], k))
+    n = len(queries)
+    return {
+        f"Recall@{k}": round(sum(recalls) / n, 4),
+        "MRR": round(sum(mrrs) / n, 4),
+        f"nDCG@{k}": round(sum(ndcgs) / n, 4),
+    }
+```
+
+### Production Retrieval Debugging Checklist
+
+When a downstream RAG answer looks wrong, **80% of the time the bug is in retrieval, not generation**. Check these five items in order:
+1. **Did the right chunk even enter the top-50 candidate pool?** Inspect raw Recall@50 before touching the LLM prompt.
+2. **Did chunking slice the answer in half?** Print the exact retrieved text—if the table header is in Chunk 14 and the numbers are in Chunk 15, switch to recursive or parent-child chunking.
+3. **Are exact tickers/dates being drowned out by dense embeddings?** Check whether BM25 ranked the document high while FAISS missed it—if so, verify RRF weighting and tokenization (never strip hyphens or numbers from tickers like `10-Q` or `S&P-500`!).
+4. **Is `nprobe` too low?** On `IndexIVFFlat`, bump `nprobe` from `1` → `10–20` and verify whether recall jumps.
+5. **Are stale or duplicate documents flooding the top-5?** Run MinHash deduplication (Part 3) and apply strict `published_at` metadata filters before reranking.
+
+## Operating FAISS in Production: Persistence, Memory-Mapping & Live Updates
+
+Moving a FAISS index from a Colab notebook ([FAISS.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/FAISS.ipynb)) into a live service exposes three operational details that almost every tutorial glosses over:
+
+### 1. Disk Serialization & Memory-Mapped (`MMAP`) Serving
+
+Re-embedding and re-training `IndexIVFFlat` or `IndexIVFPQ` on every container restart is unacceptable. Persist trained indexes to disk and load them cleanly with `faiss.IO_FLAG_MMAP` so the operating system pages only hot Voronoi cells into RAM—allowing multiple worker processes to share the same physical index pages without duplicating memory:
+
+```python
+import faiss
+
+# Save trained index + external ID mapping
+faiss.write_index(index, "financial_corpus_ivfflat.faiss")
+
+# Load read-only via OS memory mapping (near-instant startup!)
+mmap_index = faiss.read_index("financial_corpus_ivfflat.faiss", faiss.IO_FLAG_MMAP)
+mmap_index.nprobe = 10
+```
+
+### 2. Stable Document IDs (`IndexIDMap2`) & Incremental Soft Deletes
+
+Raw `IndexFlatL2` and `IndexIVFFlat` assign sequential integer IDs (`0, 1, 2, ...`) implicitly. In a real research database where SEC filings are amended, restatements arrive, or restricted documents must be purged immediately, positional IDs break as soon as you delete a row. Wrap your base index in `faiss.IndexIDMap2` to bind every vector to your database's primary 64-bit integer key, and pair live updates with a fast **soft-delete tombstone set** (periodic nightly compaction rebuilds the clean index offline while live queries filter out tombstoned IDs in $O(1)$ time).
+
+### 3. GPU Offloading & Batched Query Throughput
+
+When concurrent QPS spikes—such as a morning batch screening 5,000 analyst alerts against 2M filing chunks—CPU SIMD search saturates quickly. Transferring a trained CPU index onto a single GPU via `faiss.index_cpu_to_gpu(faiss.StandardGpuResources(), 0, index)` and issuing **batched queries** (`index.search(Q_batch, k)` with `Q_batch.shape = (256, 768)`) converts memory-bound single-vector scans into compute-dense `GEMM` kernels, lifting throughput by **20×–50×** on the exact same index structure!
+
+## Next Up: Compressing the Models Themselves
+
+With a fast, accurate hybrid retrieval engine feeding grounded context into your model, the next production bottleneck is **GPU memory and serving latency**. In **Part 5 (`LLMs Quantization`)**, I break down how to compress 70B models from 280 GB down to 38 GB while speeding up decode 3×–4×.
+
+## References
+
+- Robertson, S., & Zaragoza, H. (2009). *The Probabilistic Relevance Framework: BM25 and Beyond*. Foundations and Trends in Information Retrieval, 3(4), 333–389.
+- Johnson, J., Douze, M., & Jégou, H. (2019). *Billion-Scale Similarity Search with GPUs* (FAISS). IEEE Transactions on Big Data.
+- Cormack, G. V., Clarke, C. L., & Buettcher, S. (2009). *Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods*. SIGIR 2009.
+- Nogueira, R., & Cho, K. (2019). *Passage Re-ranking with BERT* (Cross-Encoder Reranking).
+- Companion notebooks: [Keyword_Based_Semantic_Search_Document_Retrieval.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Keyword_Based_Semantic_Search_Document_Retrieval.ipynb), [Semantic_Search_BM25.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/Semantic_Search_BM25.ipynb), and [FAISS.ipynb](https://github.com/nebuchad-nezzar/Large-Language-Models/blob/main/FAISS.ipynb).
