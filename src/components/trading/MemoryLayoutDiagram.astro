@@ -1,0 +1,102 @@
+---
+// Pure CSS-animated SVG comparing Scattered Heap Pointer-Chasing vs Contiguous 64B Cache-Line Slab
+---
+
+<figure class="not-prose my-10 border border-[#dfd2bc]/18 bg-[#0d0d0c] font-mono text-[#f3f0ea]">
+  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#dfd2bc]/14 px-5 py-3 text-[11px]">
+    <span class="uppercase tracking-widest text-[#dfd2bc]">Mechanical Sympathy · Heap Pointer-Chasing vs. 64B Contiguous Slab</span>
+    <img src="/logo.png" alt="" aria-hidden="true" class="h-4 w-auto opacity-75" />
+  </div>
+
+  <div class="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[#dfd2bc]/14">
+    <!-- Left: Scattered Heap Tree -->
+    <div class="p-5">
+      <div class="mb-2.5 flex items-center justify-between text-[11px]">
+        <span class="text-[#ea7a5c] uppercase font-semibold">Heap-Allocated Tree (std::map)</span>
+        <span class="text-[#8c867c]">~195 ns · 3–5 Cache Misses</span>
+      </div>
+      <svg viewBox="0 0 340 240" class="w-full h-auto bg-[#11110f] border border-[#dfd2bc]/12" role="img" aria-label="Heap allocated tree chasing pointers across distant RAM pages">
+        <!-- Scattered RAM blocks -->
+        <rect x="20" y="24" width="76" height="34" fill="#0d0d0c" stroke="#ea7a5c" />
+        <text x="58" y="45" text-anchor="middle" fill="#ea7a5c" font-size="9">ROOT 0x7F10</text>
+
+        <rect x="218" y="62" width="100" height="34" fill="#0d0d0c" stroke="#ea7a5c" stroke-opacity="0.7" />
+        <text x="268" y="83" text-anchor="middle" fill="#b0a99f" font-size="9">NODE 0x3A90</text>
+
+        <rect x="34" y="128" width="102" height="34" fill="#0d0d0c" stroke="#ea7a5c" stroke-opacity="0.7" />
+        <text x="85" y="149" text-anchor="middle" fill="#b0a99f" font-size="9">NODE 0x9C44</text>
+
+        <rect x="200" y="170" width="116" height="34" fill="rgba(234,122,92,0.14)" stroke="#ea7a5c" />
+        <text x="258" y="191" text-anchor="middle" fill="#ea7a5c" font-size="9">ORDER 0x1E08</text>
+
+        <!-- Long cache-miss hops -->
+        <path d="M 96 41 L 218 79" stroke="#ea7a5c" stroke-width="1.4" stroke-dasharray="4 4" class="mem-hop" fill="none" />
+        <text x="164" y="48" text-anchor="middle" fill="#ea7a5c" font-size="8">L3 MISS (+45ns)</text>
+
+        <path d="M 218 84 L 136 142" stroke="#ea7a5c" stroke-width="1.4" stroke-dasharray="4 4" class="mem-hop" fill="none" />
+        <text x="192" y="126" text-anchor="middle" fill="#ea7a5c" font-size="8">RAM MISS (+65ns)</text>
+
+        <path d="M 136 150 L 200 184" stroke="#ea7a5c" stroke-width="1.4" stroke-dasharray="4 4" class="mem-hop" fill="none" />
+
+        <text x="170" y="226" text-anchor="middle" fill="#78736a" font-size="8.5">CPU prefetcher cannot predict random heap addresses</text>
+      </svg>
+    </div>
+
+    <!-- Right: Contiguous Slab + 64B Cache Lines -->
+    <div class="p-5 bg-[#12110f]">
+      <div class="mb-2.5 flex items-center justify-between text-[11px]">
+        <span class="text-[#4db890] uppercase font-semibold">Contiguous Object Pool (alignas(64))</span>
+        <span class="text-[#dfd2bc]">~28 ns · L1/L2 Cache Hit</span>
+      </div>
+      <svg viewBox="0 0 340 240" class="w-full h-auto bg-[#0d0d0c] border border-[#4db890]/35" role="img" aria-label="Contiguous pre-allocated 64-byte cache-line aligned object pool">
+        <!-- Hash Lookup -> Direct Slot -->
+        <rect x="20" y="22" width="110" height="36" fill="#11110f" stroke="#dfd2bc" />
+        <text x="75" y="44" text-anchor="middle" fill="#dfd2bc" font-size="9">HASH(order_id)</text>
+
+        <path d="M 130 40 L 182 40 L 182 88" stroke="#4db890" stroke-width="1.6" stroke-dasharray="4 3" class="mem-fast" fill="none" />
+        <text x="242" y="44" text-anchor="middle" fill="#4db890" font-size="8.5">O(1) direct index</text>
+
+        <!-- Contiguous 64B Cache Line Slots -->
+        <text x="20" y="82" fill="#8c867c" font-size="8.5">CONTIGUOUS SLAB (1 SLOT = 1 × 64B CACHE LINE)</text>
+        <rect x="20" y="90" width="74" height="54" fill="#11110f" stroke="rgba(223,210,188,0.28)" />
+        <text x="57" y="114" text-anchor="middle" fill="#8c867c" font-size="8.5">SLOT 0</text>
+        <text x="57" y="130" text-anchor="middle" fill="#78736a" font-size="7.5">64 bytes</text>
+
+        <rect x="94" y="90" width="74" height="54" fill="#11110f" stroke="rgba(223,210,188,0.28)" />
+        <text x="131" y="114" text-anchor="middle" fill="#8c867c" font-size="8.5">SLOT 1</text>
+        <text x="131" y="130" text-anchor="middle" fill="#78736a" font-size="7.5">64 bytes</text>
+
+        <rect x="168" y="90" width="76" height="54" fill="rgba(77,184,144,0.16)" stroke="#4db890" stroke-width="1.4" class="mem-hit" />
+        <text x="206" y="114" text-anchor="middle" fill="#4db890" font-size="9" font-weight="600">SLOT 2</text>
+        <text x="206" y="130" text-anchor="middle" fill="#dfd2bc" font-size="7.5">L1 HIT 1.2ns</text>
+
+        <rect x="244" y="90" width="76" height="54" fill="#11110f" stroke="rgba(223,210,188,0.28)" />
+        <text x="282" y="114" text-anchor="middle" fill="#8c867c" font-size="8.5">SLOT 3</text>
+        <text x="282" y="130" text-anchor="middle" fill="#78736a" font-size="7.5">prefetched</text>
+
+        <!-- Embedded intrusive pointers -->
+        <rect x="20" y="164" width="300" height="36" fill="rgba(223,210,188,0.06)" stroke="rgba(223,210,188,0.25)" />
+        <text x="170" y="186" text-anchor="middle" fill="#dfd2bc" font-size="9">prev-&gt;next = next; next-&gt;prev = prev  (2 ops, 0 malloc)</text>
+
+        <text x="170" y="226" text-anchor="middle" fill="#4db890" font-size="8.5">Hardware prefetcher loads adjacent levels automatically</text>
+      </svg>
+    </div>
+  </div>
+</figure>
+
+<style>
+  @keyframes memFlow {
+    from { stroke-dashoffset: 0; }
+    to { stroke-dashoffset: -28; }
+  }
+  @keyframes memPulse {
+    0%, 100% { fill-opacity: 0.10; }
+    50% { fill-opacity: 0.28; }
+  }
+  .mem-hop { animation: memFlow 2.2s linear infinite; }
+  .mem-fast { animation: memFlow 1.1s linear infinite; }
+  .mem-hit { animation: memPulse 2s ease-in-out infinite; }
+  @media (prefers-reduced-motion: reduce) {
+    .mem-hop, .mem-fast, .mem-hit { animation: none !important; }
+  }
+</style>

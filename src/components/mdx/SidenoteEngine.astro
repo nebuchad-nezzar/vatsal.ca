@@ -204,24 +204,32 @@
     /* top is set by JS */
     left: 0;
     width: 100%;
-    transition: top 0.3s cubic-bezier(0.22, 1, 0.36, 1), transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s, color 0.2s, background 0.2s;
+    transition:
+      top 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.2s ease,
+      color 0.2s ease,
+      background-color 0.2s ease,
+      border-color 0.2s ease,
+      box-shadow 0.25s ease;
     pointer-events: auto;
     cursor: pointer;
-    
-    font-size: 0.8rem;
+
+    font-size: 0.78rem;
     line-height: 1.55;
     font-family: inherit;
-    font-style: italic;
-    color: hsl(var(--muted-foreground));
-    padding: 0.5rem;
-    border-radius: 0.5rem;
-    /* Subtle fade edges like enscribe */
-    position: absolute;
+    font-style: normal;
+    color: var(--muted-foreground);
+    background: color-mix(in oklch, var(--card) 75%, transparent);
+    border: 1px solid color-mix(in oklch, var(--primary) 16%, transparent);
+    border-left: 2px solid color-mix(in oklch, var(--primary) 42%, transparent);
+    padding: 0.7rem 0.85rem;
+    border-radius: 0.25rem;
   }
 
   /* Fade out others on hover */
   #sidenote-layer[data-has-hover="true"] .sidenote-box:not(.lit):not(.expanded) {
-    opacity: 0.4;
+    opacity: 0.45;
   }
   
   /* Dim others when one is expanded */
@@ -230,22 +238,32 @@
     pointer-events: none;
   }
 
-  .sidenote-box.lit {
-    color: hsl(var(--foreground));
-    /* Enscribe hover effect */
+  .sidenote-box.lit,
+  .sidenote-box:hover {
+    color: var(--foreground);
+    background: color-mix(in oklch, var(--card) 96%, var(--primary) 4%);
+    border-color: color-mix(in oklch, var(--primary) 55%, transparent);
+    border-left-color: var(--primary);
+    box-shadow:
+      0 0 0 1px color-mix(in oklch, var(--primary) 22%, transparent),
+      0 0 24px -4px color-mix(in oklch, var(--primary) 38%, transparent),
+      0 8px 24px -8px rgba(0, 0, 0, 0.55);
+    transform: translateY(-1px);
   }
 
   .sidenote-box.expanded {
-    background: hsl(var(--background));
-    color: hsl(var(--foreground));
+    background: var(--card);
+    color: var(--foreground);
     z-index: 30;
     cursor: auto;
-    border: 1px solid hsl(var(--border));
-    box-shadow: 0 4px 20px rgba(0,0,0,0.1);
-    /* Remove width constraint so images can grow if needed */
-    width: 120%;
-    transform: translateX(-10%) !important; 
-    /* The transform will be overridden by inline styles, so we need a child wrapper to grow */
+    border: 1px solid color-mix(in oklch, var(--primary) 50%, transparent);
+    border-left: 2px solid var(--primary);
+    box-shadow:
+      0 0 0 1px color-mix(in oklch, var(--primary) 24%, transparent),
+      0 0 28px -4px color-mix(in oklch, var(--primary) 40%, transparent),
+      0 12px 32px -8px rgba(0, 0, 0, 0.65);
+    width: 112%;
+    transform: translateX(-6%) !important;
   }
 
   .sidenote-content-inner {

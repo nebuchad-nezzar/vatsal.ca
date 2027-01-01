@@ -1,0 +1,71 @@
+---
+interface Props {
+  title: string
+  date: Date
+  url: string
+  slug: string
+}
+
+const { title, date, url, slug } = Astro.props
+
+const year = date.getUTCFullYear()
+const month = date.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' })
+
+// Build a clean, deterministic BibTeX citation key (e.g. sharma2026orderbooks)
+const slugTail = slug.split('/').pop() || 'post'
+const shortSlug = slugTail
+  .toLowerCase()
+  .replace(/[^a-z0-9]+/g, '')
+  .slice(0, 18)
+const citeKey = `sharma${year}${shortSlug || 'note'}`
+
+const safeTitle = title.replace(/[{}]/g, '')
+const bibtex = `@article{${citeKey},
+  author = {Sharma, Vatsal},
+  title = {${safeTitle}},
+  journal = {vatsal.ca},
+  year = {${year}},
+  month = {${month}},
+  url = {${url}},
+}`
+---
+
+<aside
+  class="not-prose mt-10 border border-border/80 bg-[#121210] text-foreground"
+  aria-label="Citation"
+>
+  <div class="flex items-center justify-between border-b border-border/60 px-4 py-2.5 text-xs">
+    <span class="text-muted-foreground font-medium">Cite this post</span>
+    <button
+      type="button"
+      class="cite-copy-btn cursor-pointer text-muted-foreground transition-colors hover:text-foreground"
+      data-bibtex={bibtex}
+    >
+      Copy
+    </button>
+  </div>
+  <pre class="overflow-x-auto px-4 py-3.5 font-mono text-[12.5px] leading-relaxed text-foreground/90 m-0 bg-transparent"><code>{bibtex}</code></pre>
+</aside>
+
+<script>
+  function bindCiteCopy() {
+    document.querySelectorAll<HTMLButtonElement>('.cite-copy-btn').forEach((btn) => {
+      if (btn.dataset.bound === '1') return
+      btn.dataset.bound = '1'
+      btn.addEventListener('click', async () => {
+        const text = btn.dataset.bibtex || ''
+        try {
+          await navigator.clipboard.writeText(text)
+          btn.textContent = 'Copied'
+          window.setTimeout(() => {
+            btn.textContent = 'Copy'
+          }, 1800)
+        } catch {
+          btn.textContent = 'Failed'
+        }
+      })
+    })
+  }
+  bindCiteCopy()
+  document.addEventListener('astro:page-load', bindCiteCopy)
+</script>

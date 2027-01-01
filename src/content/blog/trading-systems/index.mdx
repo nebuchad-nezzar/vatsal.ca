@@ -1,0 +1,22 @@
+---
+title: 'Trading Systems & Distributed Infrastructure'
+description: 'A systems-design deep dive into institutional trading infrastructure—from L3 matching engines and lock-free ring buffers to pre-trade risk, deterministic replay, and smart order routing.'
+date: 2026-12-30
+tags: ['Trading-Systems', 'Distributed-Systems', 'HFT', 'Series']
+image: 'assets/banner-series.jpg'
+authors: ['vatsal']
+---
+
+import OrderBookHero from '@/components/trading/OrderBookHero.astro'
+
+<OrderBookHero />
+
+Most distributed-systems literature optimizes for average throughput and eventual consistency. Electronic trading infrastructure lives under the opposite constraints: **tail latency at the 99.99th percentile**, **strict deterministic ordering**, and **zero tolerance for duplicate or un-risk-checked execution**.
+
+This series breaks down how institutional trading systems are actually architected—not as low-level C++ trivia, but as clean, composable systems-design patterns that hold up under microsecond load and institutional governance.
+
+1. **Order Books & Matching Engines Under Load** — L2 vs. L3 book architecture, why `O(1)` cancels dominate `O(log N)` inserts, intrusive linked lists, and lock-free LMAX ring buffers.
+2. **Market Data Feed Handlers & Tail Latency** *(Coming next)* — Multicast UDP, gap recovery, FIX vs. SBE serialization, and why `p99.9` jitter destroys a strategy.
+3. **Distributed Pre-Trade Risk & Kill Switches** *(Planned)* — Enforcing notional limits, fat-finger checks, and position caps in microseconds without turning risk into a global lock.
+4. **Deterministic Simulation, Event Sourcing & Replay** *(Planned)* — Running the exact same single-threaded state machine in research backtests and live production.
+5. **Smart Order Routing & Exchange Failover** *(Planned)* — Multi-venue order state machines, idempotency, drop-copy reconciliation, and surviving mid-day disconnects.

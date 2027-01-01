@@ -54,7 +54,7 @@ const id = `sidenote-${Math.random().toString(36).substr(2, 9)}`
     font-variant-numeric: oldstyle-nums;
     vertical-align: super;
     line-height: 0;
-    color: hsl(var(--muted-foreground));
+    color: var(--primary);
     background: transparent;
     border: none;
     padding: 0 0.2em;
@@ -64,24 +64,25 @@ const id = `sidenote-${Math.random().toString(36).substr(2, 9)}`
   }
 
   .sidenote-marker:hover, .sidenote-marker.lit {
-    color: hsl(var(--foreground));
-    background-color: hsl(var(--muted) / 0.5);
+    color: var(--primary-foreground);
+    background-color: var(--primary);
+    box-shadow: 0 0 12px color-mix(in oklch, var(--primary) 55%, transparent);
   }
 
   .sidenote-marker.pinned {
-    color: hsl(var(--primary-foreground));
-    background-color: hsl(var(--primary));
+    color: var(--primary-foreground);
+    background-color: var(--primary);
   }
 
   .sidenote-number {
-    font-size: 0.7em;
+    font-size: 0.72em;
     font-weight: 700;
     font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
     font-variant-numeric: oldstyle-nums;
     vertical-align: super;
     line-height: 0;
-    margin-right: 0.35em;
-    color: inherit;
+    margin-right: 0.4em;
+    color: var(--primary);
   }
 
   /* Mobile Inline Toggle */

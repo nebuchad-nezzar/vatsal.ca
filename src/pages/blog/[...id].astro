@@ -2,6 +2,7 @@
 export const prerender = true
 import Badge from '@/components/Badge.astro'
 import Breadcrumbs from '@/components/Breadcrumbs.astro'
+import CitePost from '@/components/CitePost.astro'
 import Link from '@/components/Link.astro'
 import PostHead from '@/components/PostHead.astro'
 import PostNavigation from '@/components/PostNavigation.astro'
@@ -421,6 +422,14 @@ if (isNewsletter) {
           <article class="prose min-w-0 max-w-none relative [&>hr:first-of-type]:hidden [&>h2:first-of-type]:mt-2">
             {!isNewsletter && <Content components={{ TweetEmbed }} />}
           </article>
+          {!isNewsletter && !post.data.isDaily && (
+            <CitePost
+              title={post.data.title}
+              date={post.data.date}
+              url={new URL(Astro.url.pathname, Astro.site || 'https://vatsal.ca').toString()}
+              slug={currentPostId}
+            />
+          )}
         </div>
       </div>
     )}
